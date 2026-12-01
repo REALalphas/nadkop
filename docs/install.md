@@ -2,18 +2,23 @@
 
 ## One command
 
-Run on the router as root. The one-liner fetches `get-nadkop.sh`
-from the latest GitHub release and runs it; the script's default
-`BASE_URL` already points at that same release, so no arguments
-are needed:
+Run on the router as root. The command fetches `get-nadkop.sh` from
+`realalphas.github.io`. The script downloads the installer and packages from
+the same host, under the release version pinned in `BASE_URL`.
+
+```sh
+uclient-fetch -O /tmp/get-nadkop.sh https://realalphas.github.io/nadkop/get-nadkop.sh && sh /tmp/get-nadkop.sh
+```
+
+The installer uses the configured OpenWrt package repositories to fetch any
+missing dependencies. The release is also available on GitHub.
 
 ```sh
 uclient-fetch -O /tmp/get-nadkop.sh https://github.com/REALalphas/nadkop/releases/latest/download/get-nadkop.sh && sh /tmp/get-nadkop.sh
 ```
 
 The script detects `apk` vs `opkg`, downloads the pinned release
-(core `0.3.0-r6`, LuCI `0.3.0-r13`, nfqws `2026.11.01-r1`), verifies
-SHA256 checksums for the packages and installer, and runs the installer. Override the release with
+files, verifies SHA256 checksums for the packages and installer, and runs the installer. Override the release with
 `NADKOP_CORE`, `NADKOP_UI`, `NADKOP_NFQWS` env vars; pass the CPU
 architecture as the second argument if it differs from `uname -m`.
 To install from another location, pass its URL explicitly —
@@ -31,9 +36,10 @@ sh /tmp/get-nadkop.sh BASE_URL [ARCH]
    Published targets are `x86_64` and ARM64 `aarch64_generic` (asset suffix
    `aarch64`). Check `opkg print-architecture` or `apk --print-arch` on
    the router. Other ARM64 ABIs and other architectures require a matching
-   SDK build; changing the filename suffix does not change package compatibility. Download them from the GitHub release
-   (`https://github.com/REALalphas/nadkop/releases/latest`) together
-   with `sha256sums` and `install-openwrt.sh`.
+   SDK build; changing the filename suffix does not change package compatibility.
+   For the examples below, append each filename to
+   `https://realalphas.github.io/nadkop/releases/v0.3.0-r13/`. Download the
+   packages together with `sha256sums` and `install-openwrt.sh`.
 2. Copy the three packages (`nadkop`, `nadkop-nfqws`,
    `luci-app-nadkop`) plus `sha256sums` and `install-openwrt.sh`
    to the router, e.g. into `/tmp/` (names below are the x86_64

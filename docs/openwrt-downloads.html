@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nadkop @REALalphas</title>
+  <style>
+    body { font: 1rem/1.6 system-ui, sans-serif; max-width: 46rem; margin: 3rem auto; padding: 0 1.25rem; }
+    pre { padding: 1rem; border: 1px solid; border-radius: .5rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+    :root { color-scheme: light dark; }
+  </style>
+</head>
+<body>
+  <h1>Nadkop @REALalphas</h1>
+  <p>Supports OpenWrt 25.12 and 24.10 on x86_64 and aarch64_generic.</p>
+  <p>SSH into your router as root and run the installer.</p>
+  <pre><code>uclient-fetch -O /tmp/get-nadkop.sh @MIRROR@/get-nadkop.sh &amp;&amp; sh /tmp/get-nadkop.sh</code></pre>
+  <p>Open LuCI → Services → Nadkop to configure your rules.</p>
+  <p>Nadkop @TAG@ · <a href="releases/@TAG@/source.tar.gz">Source code</a></p>
+</body>
+</html>

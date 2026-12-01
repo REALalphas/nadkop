@@ -42,12 +42,15 @@ Notes:
 - Manual dispatch retries an existing `v<UI-version>` tag; it does not create
   a tag or replace an already published release. The version must match the
   LuCI Makefile at that tag.
+- After a successful release, the OpenWrt downloads workflow uses `RELEASE_PAT`
+  to publish the latest verified packages and source archive to the generated
+  `openwrt-downloads` branch, which serves the GitHub Pages download site.
 - Release publication requires passing Go tests, vet, version consistency and
   release regression checks. Before declaring a stable release, rebuild with
   the matching SDKs and complete install, upgrade, reboot and LAN routing
   checks on dedicated VMs. Record the exact commit and package checksums in
   the release validation record.
 - Keep `build/`, `reports/`, local agent instructions, test logs and package
-  artifacts out of Git. Release source archives contain the source, tests,
+  artifacts out of source branches. Release source archives contain the source, tests,
   examples, build scripts, documentation, repository automation and license
   files. Local guidance is excluded through `.gitattributes`.

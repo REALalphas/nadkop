@@ -18,8 +18,10 @@ ABI and other targets need a build with their matching SDK. See the
 ## Install
 
 ```sh
-uclient-fetch -O /tmp/get-nadkop.sh https://github.com/REALalphas/nadkop/releases/latest/download/get-nadkop.sh && sh /tmp/get-nadkop.sh
+uclient-fetch -O /tmp/get-nadkop.sh https://realalphas.github.io/nadkop/get-nadkop.sh && sh /tmp/get-nadkop.sh
 ```
+
+The installer and OpenWrt packages are served directly from the [download page](https://realalphas.github.io/nadkop/).
 
 Then open LuCI → Services → nadkop, add a subscription and configure your rules.
 To route LAN traffic, select the LAN devices, disable firewall flow offloading,
