@@ -1,0 +1,58 @@
+name: OpenWrt downloads
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/openwrt-downloads.yml'
+      - 'scripts/mirror-openwrt-release.py'
+      - 'docs/openwrt-downloads.html'
+  workflow_dispatch:
+
+concurrency:
+  group: openwrt-downloads
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - uses: actions/checkout@v7
+        with:
+          ref: openwrt-downloads
+          path: downloads
+          # Pages ignores branch pushes made with the default GITHUB_TOKEN.
+          token: ${{ secrets.RELEASE_PAT }}
+      - name: Mirror the latest published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=$(gh release view --json tagName --jq .tagName)
+          assets=$(mktemp -d)
+          trap 'rm -rf "$assets"' EXIT
+          gh release download "$tag" --dir "$assets" \
+            --pattern '*.apk' --pattern '*.ipk' --pattern get-nadkop.sh \
+            --pattern install-openwrt.sh --pattern sha256sums
+          git fetch --depth=1 origin "refs/tags/$tag"
+          git archive --format=tar.gz --prefix="nadkop-$tag/" \
+            --output="$assets/source.tar.gz" FETCH_HEAD
+          python3 scripts/mirror-openwrt-release.py "$assets" downloads "$tag"
+          git -C downloads add .
+          if git -C downloads diff --cached --quiet; then
+            exit 0
+          fi
+          git -C downloads -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Publish OpenWrt downloads for $tag"
+          git -C downloads push origin HEAD:openwrt-downloads

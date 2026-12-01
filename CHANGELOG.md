@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Serve the OpenWrt installer and release packages from `realalphas.github.io`
+  so routers can install Nadkop when `github.com` is unreachable.
 - Serialize direct service stop and shutdown with configuration and service
   operations. Refuse a busy stop before removing network rules or processes.
 - Validate the future server catalogue before saving an imported subscription,

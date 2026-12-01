@@ -398,9 +398,9 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn('Release tag moved', result.stdout)
         self.assertFalse((self.work / 'published').exists())
 
-    def test_release_layout_and_installer(self):
+    def test_release_layout_and_mirror_installer(self):
         ver = self.version('luci-app-nadkop')
-        base = 'https://example.invalid/releases/download/v' + ver
+        base = 'https://github.com/REALalphas/nadkop/releases/download/v' + ver
         packages = ('nadkop-nfqws', 'nadkop', 'luci-app-nadkop')
         host = self.work / 'artifacts' / ('host-' + ver)
         host.mkdir(parents=True)
@@ -435,6 +435,33 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn('BASE_URL="${1:-' + base + '}"', installer)
         result = self.execute('cd release && sha256sum -c sha256sums && sh -n get-nadkop.sh')
         self.assertEqual(result.returncode, 0, result.stderr)
+
+        (release / 'source.tar.gz').write_text('source fixture')
+        script = ROOT / 'scripts/mirror-openwrt-release.py'
+        result = subprocess.run(['python3', str(script), 'release', 'site', f'v{ver}'],
+                                cwd=self.work, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        site = self.work / 'site'
+        mirrored = site / 'releases' / f'v{ver}'
+        self.assertEqual({p.name for p in mirrored.iterdir()}, expected | {
+            'get-nadkop.sh', 'install-openwrt.sh', 'sha256sums', 'source.tar.gz'})
+        getter = (site / 'get-nadkop.sh').read_text()
+        self.assertEqual(getter, (mirrored / 'get-nadkop.sh').read_text())
+        self.assertIn(f'BASE_URL="${{1:-https://realalphas.github.io/nadkop/releases/v{ver}}}"', getter)
+        self.assertNotIn('github.com', getter)
+        page = (site / 'index.html').read_text(encoding='utf-8')
+        self.assertIn('<html lang="en">', page)
+        self.assertIn('<h1>Nadkop @REALalphas</h1>', page)
+        self.assertIn('https://realalphas.github.io/nadkop/get-nadkop.sh', page)
+        result = self.execute(f'cd site/releases/v{ver} && sha256sum --strict -c sha256sums && sh -n get-nadkop.sh')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        (release / sorted(expected)[0]).write_text('corrupt package')
+        result = subprocess.run(['python3', str(script), 'release', 'bad-site', f'v{ver}'],
+                                cwd=self.work, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Release checksum missing or invalid', result.stderr)
+        self.assertFalse((self.work / 'bad-site').exists())
 
 
 if __name__ == '__main__':
