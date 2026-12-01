@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Установка Nadkop на OpenWrt</title>
+  <style>
+    body { font: 1rem/1.6 system-ui, sans-serif; max-width: 46rem; margin: 3rem auto; padding: 0 1.25rem; }
+    pre { padding: 1rem; border: 1px solid; border-radius: .5rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+    :root { color-scheme: light dark; }
+  </style>
+</head>
+<body>
+  <h1>Установка Nadkop на OpenWrt</h1>
+  <p>Поддерживаются OpenWrt 25.12 и 24.10 на x86_64 и aarch64_generic.</p>
+  <p>Выполните команду в SSH на роутере под root.</p>
+  <pre><code>uclient-fetch -O /tmp/get-nadkop.sh https://realalphas.github.io/nadkop/get-nadkop.sh &amp;&amp; sh /tmp/get-nadkop.sh</code></pre>
+  <p>После установки откройте LuCI → Services → Nadkop и настройте правила.</p>
+  <p>Nadkop v0.3.0-r13 · <a href="releases/v0.3.0-r13/source.tar.gz">Исходный код</a></p>
+</body>
+</html>
