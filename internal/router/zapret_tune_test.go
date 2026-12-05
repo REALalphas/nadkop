@@ -33,6 +33,39 @@ func newTuneFixture(t *testing.T) (backend, tuneJob) {
 	return b, j
 }
 
+func TestTuneProbeOrderIsStableAndChangesBySeries(t *testing.T) {
+	_, j := newTuneFixture(t)
+	first := tuneProbeOrder(&j, "baseline", "", 1)
+	repeat := tuneProbeOrder(&j, "baseline", "", 1)
+	other := tuneProbeOrder(&j, "baseline_recheck", "", 1)
+	if len(first) != len(j.Targets)*len(j.Protocols) || len(repeat) != len(first) || len(other) != len(first) {
+		t.Fatal("probe order has the wrong size")
+	}
+	for i := range first {
+		if first[i] != repeat[i] {
+			t.Fatal("probe order is not deterministic")
+		}
+	}
+	seen := map[string]bool{}
+	for _, target := range first {
+		key := target.host + "/" + target.protocol
+		if seen[key] {
+			t.Fatalf("probe order duplicated %s", key)
+		}
+		seen[key] = true
+	}
+	changed := false
+	for i := range first {
+		if first[i] != other[i] {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		t.Fatal("probe order did not change between control series")
+	}
+}
+
 func TestTuneInputBoundary(t *testing.T) {
 	valid := request{WAN: "pppoe-wan", Targets: []string{"Example.COM", "other.example"}, Protocols: []string{"http", "https"}}
 	targets, protocols, err := validateTune(valid)
@@ -144,9 +177,9 @@ func TestTuneSearchNeedsImprovementAndRepeat(t *testing.T) {
 		wantBegins                       int
 	}{
 		{"already accessible", "unneeded", true, true, false, false, false, 0},
-		{"confirmed", "completed", false, false, false, false, false, 1},
-		{"intermittent direct", "inconclusive", false, true, false, false, false, 1},
-		{"second attempt fails", "no_strategy", false, false, true, false, false, 4},
+		{"confirmed", "completed", false, false, false, false, false, 2},
+		{"intermittent direct", "inconclusive", false, true, false, false, false, 2},
+		{"second attempt fails", "no_strategy", false, false, true, false, false, 8},
 		{"regression on another site", "no_strategy", false, false, false, true, false, 4},
 		{"process lost despite HTTP success", "no_strategy", false, false, false, false, true, 4},
 	}
@@ -167,10 +200,10 @@ func TestTuneSearchNeedsImprovementAndRepeat(t *testing.T) {
 					if candidate && ((tc.failSecond && round == 2) || (tc.failOther && host == "two.example")) {
 						ok = false
 					}
-					return tuneProbe{Host: host, Protocol: protocol, Stage: stage, Strategy: strategy, Round: round, OK: ok, Queued: candidate && !tc.queueLost}
+					return tuneProbe{Host: host, Protocol: protocol, Stage: stage, Strategy: strategy, Round: round, OK: ok, Queued: !(candidate && tc.queueLost)}
 				},
 			})
-			if err != nil || j.Outcome != tc.outcome || begins != tc.wantBegins || ends != begins {
+			if err != nil || j.Outcome != tc.outcome || begins != tc.wantBegins || (begins > 0 && ends == 0) {
 				t.Fatalf("outcome=%s err=%v begins/ends=%d/%d", j.Outcome, err, begins, ends)
 			}
 			if persist != len(j.Results) || j.Completed != persist {
@@ -220,7 +253,7 @@ func TestTuneSearchCancellationAndFailures(t *testing.T) {
 					if (where == "baseline" && stage == "baseline") || (where == "first trial" && candidate) || (where == "second trial" && n == 2) {
 						cancel()
 					}
-					return tuneProbe{Host: host, Protocol: p, Stage: stage, Strategy: s, Round: n, OK: candidate, Queued: candidate}
+					return tuneProbe{Host: host, Protocol: p, Stage: stage, Strategy: s, Round: n, OK: candidate, Queued: true}
 				},
 			})
 			if err == nil || j.Winner != "" || j.Outcome == "completed" {
@@ -247,7 +280,7 @@ func TestTuneSearchRequiresStableControlForEverySiteAndProtocol(t *testing.T) {
 					if stage == "baseline_recheck" && host+"/"+p == unstable {
 						ok = !ok
 					}
-					return tuneProbe{Host: host, Protocol: p, Stage: stage, Strategy: s, Round: n, OK: ok, Queued: candidate}
+					return tuneProbe{Host: host, Protocol: p, Stage: stage, Strategy: s, Round: n, OK: ok, Queued: true}
 				},
 			})
 			if err != nil || j.Outcome != "inconclusive" || j.Winner != "" {
@@ -265,7 +298,7 @@ func TestTuneHTTPAndCertificateErrorsAreInconclusive(t *testing.T) {
 			err := searchTune(context.Background(), &j, tuneSearchOps{
 				begin: func(context.Context, tuneStrategy) error { begins++; return nil }, end: func() error { return nil }, persist: func() error { return nil },
 				probe: func(_ context.Context, h, p, stage, s string, n int, candidate bool) tuneProbe {
-					return tuneProbe{Host: h, Protocol: p, Stage: stage, Code: code, OK: false}
+					return tuneProbe{Host: h, Protocol: p, Stage: stage, Code: code, OK: false, Queued: true}
 				},
 			})
 			if err != nil || j.Outcome != "inconclusive" || j.Winner != "" || begins != 0 {

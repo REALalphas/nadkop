@@ -23,7 +23,7 @@ snapshot(){
  if [ -e /etc/nadkop/.save-state.json ];then sha256sum /etc/nadkop/.save-state.json;else echo 'save-state absent';fi
  if /etc/init.d/nadkop enabled;then echo 'autostart enabled';else echo 'autostart disabled';fi
  readlink /var/run/nadkop/current
- ubus call service list '{"name":"nadkop"}' | jsonfilter -e '@.nadkop.instances.*.pid'
+	ubus call service list '{"name":"nadkop"}' 2>/dev/null | jsonfilter -e '@.nadkop.instances.*.pid' || true
  nft list table inet nadkop
 }
 snapshot > "$work/before"
@@ -114,24 +114,15 @@ must test "$(field status)" = inconclusive
 must test "$(field 'results[0].code')" = tls_certificate
 assert_clean
 ok 'untrusted TLS certificate cannot produce a strategy'
-# Reject only baseline socket marks. Candidate traffic traverses real nfqws and
-# its isolated queue. This fixture proves plumbing, not ISP DPI effectiveness.
-ip netns exec "$router" nft -f - <<'NFT'
-table inet tuner_fixture {
- chain output { type filter hook output priority -160; policy accept;
- meta mark == 0x28000001 tcp dport 80 reject with tcp reset
- }
-}
-NFT
+# The old tuner used a separate baseline mark. Rejecting that mark made a
+# candidate look successful even when the server was equally reachable. The
+# control now uses the same nfqws queue, mark, WAN, and destination rule.
 start target.tuner.test http
 wait_terminal
-must test "$(field status)" = completed
-must test "$(field winner)" = multisplit
-must test "$(field 'results[1].queued')" = true
+must test "$(field status)" = unneeded
+must test "$(field winner)" = ''
 assert_clean
-selection="$(rpc "{\"action\":\"select\",\"wan\":\"nktune-wan\",\"revision\":\"$revision\",\"job\":\"$job\",\"strategy\":\"multisplit\"}")"
-must test "$(printf '%s' "$selection" | jsonfilter -e '@.strategy')" = multisplit
-ok 'two real candidate probes + alternating failed baseline + explicit selection'
+ok 'same-queue control prevents the old mark-based false positive'
 # Keep candidate connections pending so process failures are reproducible.
 ip netns exec "$server" nft -f - <<'NFT'
 table inet tuner_server_fixture {

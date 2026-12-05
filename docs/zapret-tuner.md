@@ -65,9 +65,9 @@ process liveness, and temp-table ownership all count.
 
 The `inet nadkop_tune_<random ID>` table holds only postrouting for the
 exact socket mark 0x28000000, the given WAN, the pinned destination addresses,
-and TCP 80/443. Control sockets use 0x28000001. Both marks include the
-production bypass 0x20000000, so the live queue 200 never processes them.
-Normal connections never get these marks. The table is created atomically with
+and TCP 80/443. Baseline controls and strategy candidates use this same mark,
+queue, route, and address set. Their only intended difference is the temporary
+nfqws desync profile. Normal connections never get this mark. The table is created atomically with
 `create` and a unique owner comment. A foreign same-named table is never
 deleted. Every temporary process and rule carries its own ID.
 
@@ -119,12 +119,14 @@ ssh -i ~/.ssh/nadkop_vm_key root@<vm-mgmt-ip> \
   'NADKOP_TUNER_VM_TEST=1 sh /tmp/test-zapret-tuner-openwrt.sh'
 ```
 
-The script creates two separate network namespaces, a local HTTP/TLS server, and
-an isolated network fault for the control mark only. It checks real
+The script creates two separate network namespaces and a local HTTP/TLS server.
+It checks real
 nfqws/NFQUEUE, cancel, SIGKILL of worker/guard/nfqws, and deadline; it never stops the
 working service and compares config, HWID, UCI, generation, PID, and the production
 table before/after. The synthetic public IP exists only inside the namespace.
-This test proves isolation and failure handling, not real-DPI bypass effectiveness.
+It also verifies that a reachable server cannot become a false positive because
+the baseline used a different socket mark. This test proves isolation and failure
+handling, not real-DPI bypass effectiveness.
 
 Limits: four built-in strategies, IPv4 HTTP/HTTPS from the router, one IPv4
 per domain, no QUIC/HTTP3, IPv6, custom-argument brute force, or LAN probes.
