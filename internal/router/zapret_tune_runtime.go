@@ -379,6 +379,37 @@ func tunePreflight(ctx context.Context, j tuneJob, run commandRunner) error {
 	return nil
 }
 
+func tuneCheckRoutes(ctx context.Context, j tuneJob, run commandRunner) error {
+	for _, host := range j.Targets {
+		for _, protocol := range j.Protocols {
+			for _, mark := range []int{tuneMark} {
+				// Without fibmatch, a lookup with oif can synthesize an on-link
+				// route even when the WAN has no matching routing table entry.
+				args := []string{"-j", "-4", "route", "get", "fibmatch", j.Addresses[host],
+					"mark", fmt.Sprintf("%#x", mark), "ipproto", "tcp", "dport", tunePort(protocol)}
+				if _, err := run(ctx, "/sbin/ip", append(args, "oif", j.WAN)...); err == nil {
+					continue
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				data, err := run(ctx, "/sbin/ip", args...)
+				var routes []struct {
+					Device string `json:"dev"`
+				}
+				if err == nil && json.Unmarshal(data, &routes) == nil && len(routes) == 1 {
+					dev := routes[0].Device
+					if dev != j.WAN && dev != "lo" && tuneWANPattern.MatchString(dev) {
+						return fmt.Errorf("WAN %s has no IPv4 route to %s for %s. Select %s as the Internet uplink device.", j.WAN, host, strings.ToUpper(protocol), dev)
+					}
+				}
+				return fmt.Errorf("Cannot verify an IPv4 route to %s for %s via WAN %s. Check the selected Internet uplink device.", host, strings.ToUpper(protocol), j.WAN)
+			}
+		}
+	}
+	return nil
+}
+
 func netLookupTune(ctx context.Context, network, host string) ([]net.IP, error) {
 	return net.DefaultResolver.LookupIP(ctx, network, host)
 }
@@ -403,11 +434,11 @@ func resolveTune(ctx context.Context, hosts []string, lookup func(context.Contex
 		ips, err := lookup(lookupCtx, "ip4", host)
 		cancel()
 		if err != nil || len(ips) == 0 {
-			return nil, errors.New("DNS did not return an IPv4 address for site" + host)
+			return nil, errors.New("DNS did not return an IPv4 address for site " + host)
 		}
 		for _, ip := range ips {
 			if !publicTuneIP(ip) {
-				return nil, errors.New("DNS returned a non-public address for site" + host + "; check was stopped")
+				return nil, errors.New("DNS returned a non-public address for site " + host + "; check was stopped")
 			}
 		}
 		result[host] = ips[0].To4().String()
@@ -474,18 +505,18 @@ func tuneQueueOwned(path string, pid int) bool {
 	return false
 }
 
+func tunePort(protocol string) string {
+	if protocol == "http" {
+		return "80"
+	}
+	return "443"
+}
+
 func tuneHTTP(ctx context.Context, j tuneJob, host, protocol, stage, strategy string, round int, candidate bool) tuneProbe {
 	r := tuneProbe{Host: host, Protocol: protocol, Stage: stage, Strategy: strategy, Round: round}
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	port := "443"
-	if protocol == "http" {
-		port = "80"
-	}
-	mark := tuneMark + 1 // Dedicated baseline identity; still bypasses production Zapret.
-	if candidate {
-		mark = tuneMark
-	}
+	mark := tuneMark
 	dialer := net.Dialer{Timeout: 3 * time.Second, Control: func(_, _ string, conn syscall.RawConn) error {
 		var setErr error
 		err := conn.Control(func(fd uintptr) {
@@ -502,7 +533,7 @@ func tuneHTTP(ctx context.Context, j tuneJob, host, protocol, stage, strategy st
 	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true, ForceAttemptHTTP2: false, TLSHandshakeTimeout: 3 * time.Second,
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host},
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "tcp4", net.JoinHostPort(j.Addresses[host], port))
+			return dialer.DialContext(ctx, "tcp4", net.JoinHostPort(j.Addresses[host], tunePort(protocol)))
 		}}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

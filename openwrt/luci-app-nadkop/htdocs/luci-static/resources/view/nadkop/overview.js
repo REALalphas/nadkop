@@ -299,7 +299,7 @@ return view.extend({
      content.push(E('details',{},[E('summary',{},['Per-site and per-protocol results ('+job.results.length+')']),E('ul',{'class':'nk-tune-results'},job.results.map(function(r){
       var stage=r.stage==='baseline'?'No strategy':r.stage==='baseline_recheck'?'No-strategy recheck':(titles[r.strategy]||r.strategy)+' · attempt '+r.round;
       var reason={timeout:'timed out',connection_or_tls:'connection or TLS error',tls_certificate:'TLS certificate error',http_status_or_body:'HTTP or response read error',queue_not_used:'nfqws processing not confirmed'}[r.code]||r.code;
-      return E('li',{},[E('strong',{},[r.host+' · '+r.protocol.toUpperCase()]),E('span',{},[stage]),E('span',{},[(r.ok?'Available':'Failed: '+reason)+(r.httpStatus?' · HTTP '+r.httpStatus:'')+' · '+r.delayMs+' ms'+(r.strategy?(r.queued?' · nfqws confirmed':' · nfqws not confirmed'):'')])]);
+      return E('li',{},[E('strong',{},[r.host+' · '+r.protocol.toUpperCase()]),E('span',{},[stage]),E('span',{},[(r.ok?'Available':'Failed: '+reason)+(r.httpStatus?' · HTTP '+r.httpStatus:'')+' · '+r.delayMs+' ms'+(r.queued?' · nfqws confirmed':' · nfqws not confirmed')])]);
      }))]));
     }
     if(job.winner){var winner=(job.strategies||[]).find(function(s){return s.id===job.winner;});if(winner)content.push(E('pre',{'class':'nk-tune-args'},[winner.args.join('\n')]));}

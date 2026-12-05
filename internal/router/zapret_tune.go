@@ -221,9 +221,9 @@ func (b backend) tuneStartWith(ctx context.Context, r request, run commandRunner
 	}
 	j := tuneJob{ID: hex.EncodeToString(random[:]), Status: "queued", Message: "Preparing check", Revision: rev, WAN: r.WAN,
 		Targets: targets, Protocols: protocols, Strategies: tuneStrategies(), Results: []tuneProbe{}, StartedAt: time.Now().Unix(), ExpiresAt: time.Now().Add(tuneDuration).Unix()}
-	// Failed candidates use at most three rounds; the winning/final candidate
-	// may use four, after which the search always returns. Include baseline.
-	j.Total = len(targets) * len(protocols) * (1 + 3*len(j.Strategies) + 1)
+	// Each strategy can use two candidate rounds with a control before and
+	// after the second round. Include the initial control series.
+	j.Total = len(targets) * len(protocols) * (1 + 4*len(j.Strategies))
 	if err = os.Mkdir(b.tuneDir(j.ID), 0700); err != nil {
 		return nil, errors.New("Failed to create check")
 	}

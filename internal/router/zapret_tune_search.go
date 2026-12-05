@@ -3,50 +3,82 @@ package router
 import (
 	"context"
 	"errors"
+	"hash/fnv"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
 
 type tuneSearchOps struct {
 	begin   func(context.Context, tuneStrategy) error
+	control func(context.Context) error
 	end     func() error
 	probe   func(context.Context, string, string, string, string, int, bool) tuneProbe
 	persist func() error
 }
 
+type tuneProbeTarget struct{ host, protocol string }
+
+func tuneProbeOrder(j *tuneJob, stage, strategy string, n int) []tuneProbeTarget {
+	order := make([]tuneProbeTarget, 0, len(j.Targets)*len(j.Protocols))
+	for _, host := range j.Targets {
+		for _, protocol := range j.Protocols {
+			order = append(order, tuneProbeTarget{host: host, protocol: protocol})
+		}
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(j.ID + "|" + stage + "|" + strategy + "|" + strconv.Itoa(n)))
+	random := rand.New(rand.NewSource(int64(h.Sum64())))
+	random.Shuffle(len(order), func(i, k int) { order[i], order[k] = order[k], order[i] })
+	return order
+}
+
+func tuneStageQueued(j *tuneJob, stage string, round int) bool {
+	found := false
+	for _, result := range j.Results {
+		if result.Stage != stage || result.Round != round {
+			continue
+		}
+		found = true
+		if !result.Queued {
+			return false
+		}
+	}
+	return found
+}
+
 func searchTune(ctx context.Context, j *tuneJob, ops tuneSearchOps) error {
 	round := func(stage, strategy string, n int, candidate bool) (map[string]bool, error) {
-		good := map[string]bool{}
-		for _, host := range j.Targets {
-			for _, protocol := range j.Protocols {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				r := ops.probe(ctx, host, protocol, stage, strategy, n, candidate)
-				if candidate && !r.Queued {
-					r.OK = false
-					if r.Code == "" {
-						r.Code = "queue_not_used"
-					}
-				}
-				good[host+"/"+protocol] = r.OK
-				j.Results = append(j.Results, r)
-				j.Completed++
-				if err := ops.persist(); err != nil {
-					return nil, errors.New("Failed to save check results")
-				}
+		if !candidate && ops.control != nil {
+			if err := ops.control(ctx); err != nil {
+				return nil, err
 			}
 		}
-		if candidate {
-			count := len(j.Targets) * len(j.Protocols)
-			lost := count > 0
-			for _, r := range j.Results[len(j.Results)-count:] {
-				lost = lost && r.Code == "table_lost"
+		good := map[string]bool{}
+		for _, target := range tuneProbeOrder(j, stage, strategy, n) {
+			host, protocol := target.host, target.protocol
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			if lost {
+			r := ops.probe(ctx, host, protocol, stage, strategy, n, candidate)
+			if !r.Queued {
+				r.OK = false
+				if r.Code == "" {
+					r.Code = "queue_not_used"
+				}
+			}
+			good[host+"/"+protocol] = r.OK
+			j.Results = append(j.Results, r)
+			j.Completed++
+			if err := ops.persist(); err != nil {
+				return nil, errors.New("Failed to save check results")
+			}
+			if r.Code == "table_lost" {
 				return nil, errors.New(tuneTableLostMessage)
 			}
 		}
@@ -63,7 +95,19 @@ func searchTune(ctx context.Context, j *tuneJob, ops tuneSearchOps) error {
 	j.Message = "Check without strategy"
 	baseline, err := round("baseline", "", 1, false)
 	if err != nil {
+		if ops.control != nil {
+			_ = ops.end()
+		}
 		return err
+	}
+	if ops.control != nil {
+		if err := ops.end(); err != nil {
+			return err
+		}
+	}
+	if ops.control != nil && !tuneStageQueued(j, "baseline", 1) {
+		j.Outcome, j.Message = "inconclusive", "The control probes did not pass through the temporary NFQUEUE. The comparison is invalid; repeat tuning."
+		return nil
 	}
 	if all(baseline) {
 		j.Outcome, j.Message = "unneeded", "All selected sites are reachable without a strategy. No improvement confirmed."
@@ -88,6 +132,11 @@ func searchTune(ctx context.Context, j *tuneJob, ops tuneSearchOps) error {
 			_ = ops.end()
 			return err
 		}
+		if ops.control != nil && !tuneStageQueued(j, "baseline_recheck", 1) {
+			_ = ops.end()
+			j.Outcome, j.Message = "inconclusive", "The control recheck did not pass through the temporary NFQUEUE. The comparison is invalid; repeat tuning."
+			return nil
+		}
 		if !all(good) {
 			if err := ops.end(); err != nil {
 				return err
@@ -98,6 +147,9 @@ func searchTune(ctx context.Context, j *tuneJob, ops tuneSearchOps) error {
 		control, err := round("baseline_recheck", "", 1, false)
 		if err != nil {
 			_ = ops.end()
+			return err
+		}
+		if err := ops.begin(ctx, strategy); err != nil {
 			return err
 		}
 		good, err = round("strategy", strategy.ID, 2, true)
@@ -114,7 +166,19 @@ func searchTune(ctx context.Context, j *tuneJob, ops tuneSearchOps) error {
 		j.Message = "Repeat comparison without strategy"
 		recheck, err := round("baseline_recheck", "", 2, false)
 		if err != nil {
+			if ops.control != nil {
+				_ = ops.end()
+			}
 			return err
+		}
+		if ops.control != nil {
+			if err := ops.end(); err != nil {
+				return err
+			}
+		}
+		if ops.control != nil && !tuneStageQueued(j, "baseline_recheck", 2) {
+			j.Outcome, j.Message = "inconclusive", "The final control recheck did not pass through the temporary NFQUEUE. The comparison is invalid; repeat tuning."
+			return nil
 		}
 		stable := true
 		for key, wasOK := range baseline {
@@ -131,11 +195,41 @@ func searchTune(ctx context.Context, j *tuneJob, ops tuneSearchOps) error {
 			j.Outcome, j.Message = "inconclusive", "Access without a strategy changed during the check. Result is unconfirmed; repeat tuning."
 			return nil
 		}
-		j.Winner, j.Outcome, j.Message = strategy.ID, "completed", "Strategy passed two checks of all sites interleaved with failing control requests without a strategy. This is the result of the selected probes, not a guarantee of bypassing any DPI."
+		j.Winner, j.Outcome, j.Message = strategy.ID, "completed", "Strategy passed two checks of all sites interleaved with same-path control requests without a strategy. This is the result of the selected probes, not a guarantee of bypassing any DPI."
 		return nil
 	}
-	j.Outcome, j.Message = "no_strategy", "No strategy passed the check of all sites and protocols. Check DNS, provider access, and the selected sites."
+	j.Outcome, j.Message = "no_strategy", tuneNoStrategyMessage(j, baseline)
 	return nil
+}
+
+func tuneNoStrategyMessage(j *tuneJob, baseline map[string]bool) string {
+	reached := map[string]bool{}
+	for _, r := range j.Results {
+		if r.Stage == "strategy" && r.OK && r.Queued {
+			reached[r.Host+"/"+r.Protocol] = true
+		}
+	}
+	var improved, failed []string
+	for _, host := range j.Targets {
+		for _, protocol := range j.Protocols {
+			key := host + "/" + protocol
+			label := host + " (" + strings.ToUpper(protocol) + ")"
+			switch {
+			case !reached[key]:
+				failed = append(failed, label)
+			case !baseline[key]:
+				improved = append(improved, label)
+			}
+		}
+	}
+	message := "No strategy passed the check of all sites and protocols."
+	if len(improved) > 0 {
+		message += " At least one strategy reached " + strings.Join(improved, ", ") + " after the initial check without a strategy failed. Run tuning for those sites and protocols separately to confirm the result."
+	}
+	if len(failed) > 0 {
+		message += " Every strategy failed for " + strings.Join(failed, ", ") + "."
+	}
+	return message
 }
 
 func (b backend) tuneRun(ctx context.Context, j *tuneJob) error {
@@ -147,6 +241,9 @@ func (b backend) tuneRun(ctx context.Context, j *tuneJob) error {
 		return err
 	}
 	j.Addresses = addresses
+	if err := tuneCheckRoutes(ctx, *j, command); err != nil {
+		return err
+	}
 	if err := b.writeTune(*j); err != nil {
 		return errors.New("Failed to save probe addresses")
 	}
@@ -182,14 +279,14 @@ func (b backend) tuneRun(ctx context.Context, j *tuneJob) error {
 		tableErr := checkTable()
 		return errors.Join(tableErr, stop())
 	}
-	begin := func(ctx context.Context, s tuneStrategy) error {
+	launch := func(ctx context.Context, rawArgs []string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if err := stop(); err != nil {
 			return err
 		}
-		args := append([]string{"--qnum=201", "--uid=2147483647:2147483647", "--dpi-desync-fwmark=0x40000000", "--comment=nadkop-tune-" + j.ID}, s.Args...)
+		args := append([]string{"--qnum=201", "--uid=2147483647:2147483647", "--dpi-desync-fwmark=0x40000000", "--comment=nadkop-tune-" + j.ID}, rawArgs...)
 		if _, err := command(ctx, "/usr/sbin/nfqws", append([]string{"--dry-run"}, args...)...); err != nil {
 			return errors.New("nfqws does not support the strategy from the check set")
 		}
@@ -247,25 +344,31 @@ func (b backend) tuneRun(ctx context.Context, j *tuneJob) error {
 		}
 		return checkTable()
 	}
+	begin := func(ctx context.Context, s tuneStrategy) error {
+		return launch(ctx, s.Args)
+	}
+	control := func(ctx context.Context) error {
+		// Baseline uses the same queue, mark, WAN, addresses, and ports. With
+		// no desync profile nfqws forwards the packets without changing them.
+		return launch(ctx, []string{"--filter-tcp=80,443"})
+	}
 	probe := func(ctx context.Context, host, protocol, stage, strategy string, round int, candidate bool) tuneProbe {
 		_, before, dropsBefore, beforeErr := tuneQueueStats("/proc/net/netfilter/nfnetlink_queue")
 		ownedBefore := tuneQueueOwned("/proc/net/netfilter/nfnetlink_queue", j.EnginePID)
 		r := tuneHTTP(ctx, *j, host, protocol, stage, strategy, round, candidate)
-		if candidate {
-			present, after, dropsAfter, err := tuneQueueStats("/proc/net/netfilter/nfnetlink_queue")
-			queued, code := tuneCandidateVerdict(tuneQueueObservation{
-				present: present, ownedBefore: ownedBefore,
-				ownedAfter: tuneQueueOwned("/proc/net/netfilter/nfnetlink_queue", j.EnginePID),
-				alive:      tuneAlive(j.EnginePID, j.EngineTick),
-				before:     before, after: after, dropsBefore: dropsBefore, dropsAfter: dropsAfter,
-				beforeErr: beforeErr, afterErr: err,
-			}, func() (bool, error) { return tuneOwnsTable(ctx, j.ID, command) })
-			r.Queued = queued
-			if !r.Queued {
-				r.OK, r.Code = false, code
-			}
+		present, after, dropsAfter, err := tuneQueueStats("/proc/net/netfilter/nfnetlink_queue")
+		queued, code := tuneCandidateVerdict(tuneQueueObservation{
+			present: present, ownedBefore: ownedBefore,
+			ownedAfter: tuneQueueOwned("/proc/net/netfilter/nfnetlink_queue", j.EnginePID),
+			alive:      tuneAlive(j.EnginePID, j.EngineTick),
+			before:     before, after: after, dropsBefore: dropsBefore, dropsAfter: dropsAfter,
+			beforeErr: beforeErr, afterErr: err,
+		}, func() (bool, error) { return tuneOwnsTable(ctx, j.ID, command) })
+		r.Queued = queued
+		if !r.Queued {
+			r.OK, r.Code = false, code
 		}
 		return r
 	}
-	return searchTune(ctx, j, tuneSearchOps{begin, end, probe, func() error { return b.writeTune(*j) }})
+	return searchTune(ctx, j, tuneSearchOps{begin: begin, control: control, end: end, probe: probe, persist: func() error { return b.writeTune(*j) }})
 }
