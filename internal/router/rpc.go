@@ -428,12 +428,8 @@ func (b backend) call(ctx context.Context, method string, r request) (any, error
 			}
 		}()
 		if method == "service" {
-			// procd updates the service only after generation/preflight succeeds.
-			// Calling restart would stop the working generation before validation.
-			cmd := exec.CommandContext(ctx, "/etc/init.d/nadkop", "start")
-			cmd.Env = append(os.Environ(), "NADKOP_PREPARED="+dir)
-			if err := cmd.Run(); err != nil {
-				return nil, errors.New("Service operation failed; inspect service status")
+			if err := startPreparedService(ctx, dir); err != nil {
+				return nil, err
 			}
 			// The service owns this generation after a successful start.
 			dir = ""
@@ -441,6 +437,17 @@ func (b backend) call(ctx context.Context, method string, r request) (any, error
 		return map[string]any{"ok": true, "nodeCount": len(nodes)}, nil
 	}
 	return nil, errors.New("Unknown method")
+}
+
+func startPreparedService(ctx context.Context, dir string) error {
+	// procd updates the service only after generation/preflight succeeds.
+	// Calling restart would stop the working generation before validation.
+	cmd := exec.CommandContext(ctx, "/etc/init.d/nadkop", "start")
+	cmd.Env = append(os.Environ(), "NADKOP_PREPARED="+dir)
+	if err := cmd.Run(); err != nil {
+		return errors.New("Service operation failed; inspect service status")
+	}
+	return nil
 }
 
 func (b backend) load(ctx context.Context) (core.Config, []core.Node, error) {
