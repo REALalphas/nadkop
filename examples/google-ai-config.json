@@ -1,0 +1,62 @@
+{
+  "sources": [
+    {"name": "local", "file": "/etc/nadkop/nodes.json"}
+  ],
+  "default": "direct",
+  "socksPort": 1080,
+  "transparent": {
+    "enabled": true,
+    "interfaces": ["br-lan"],
+    "port": 12345,
+    "dnsPort": 1053,
+    "dnsUpstream": "127.0.0.1",
+    "ipv6": true
+  },
+  "rules": [
+    {
+      "name": "Block DoH/DoT resolvers",
+      "domains": [
+        "dns.google",
+        "cloudflare-dns.com",
+        "mozilla.cloudflare-dns.com",
+        "dns.quad9.net",
+        "doh.opendns.com",
+        "dns.adguard-dns.com",
+        "dns.nextdns.io"
+      ],
+      "ips": [
+        "8.8.8.8",
+        "8.8.4.4",
+        "1.1.1.1",
+        "1.0.0.1",
+        "9.9.9.9",
+        "149.112.112.112",
+        "2001:4860:4860::8888",
+        "2001:4860:4860::8844",
+        "2606:4700:4700::1111",
+        "2606:4700:4700::1001",
+        "2620:fe::fe",
+        "2620:fe::9"
+      ],
+      "action": "block"
+    },
+    {
+      "name": "Google AI and Antigravity",
+      "domains": [
+        "antigravity.google",
+        "googleapis.com",
+        "google.com",
+        "gstatic.com",
+        "googleusercontent.com",
+        "1e100.net"
+      ],
+      "action": "proxy",
+      "node": "local/example"
+    },
+    {
+      "name": "Direct regional IPs (example)",
+      "ips": ["203.0.113.0/24"],
+      "action": "direct"
+    }
+  ]
+}

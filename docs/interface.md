@@ -8,6 +8,9 @@ provides five tabs: Rules, Subscriptions, Settings, Import and Diagnostics.
 Rules are evaluated from top to bottom; reorder them with the arrow controls
 or drag handles. Domains, IP/CIDR ranges and geodata sets within a rule are
 alternatives. Each condition can be disabled while keeping its saved values.
+Place domain `proxy` rules (such as Google AI / Gemini / Antigravity) above
+regional `direct` IP/GeoIP rules; see [Google AI and DoH/DoT](google-ai-and-doh.md)
+for recommended domains and FakeDNS notes.
 
 Choose Direct, VPN, Block or Zapret. VPN rules use one server or a group. Groups
 can choose the first available server or the server with the lowest measured
