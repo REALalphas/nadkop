@@ -48,10 +48,95 @@ func monitorLease(ctx context.Context, path string) (func(), error) {
 	}
 }
 
+type priorityState struct {
+	activeID  string
+	activeTag string
+	failures  int
+}
+
+type monitorState struct {
+	priority map[string]priorityState
+}
+
+func newMonitorState() *monitorState {
+	return &monitorState{priority: map[string]priorityState{}}
+}
+
+func memberIndex(group HealthGroup, id, tag string) int {
+	if id == "" || tag == "" || tag == "block" {
+		return -1
+	}
+	for i, member := range group.Members {
+		if member.ID == id && member.Tag == tag {
+			return i
+		}
+	}
+	return -1
+}
+
+func memberByTag(group HealthGroup, tag string) (int, HealthMember) {
+	if tag == "" || tag == "block" {
+		return -1, HealthMember{}
+	}
+	for i, member := range group.Members {
+		if member.Tag == tag {
+			return i, member
+		}
+	}
+	return -1, HealthMember{}
+}
+
+// resolve applies priority failover hysteresis across cycles: once a priority
+// group has an active server, switching down to a lower-priority fallback
+// requires priorityFailoverThreshold consecutive failed cycles. Initial
+// selection, recovery to a higher-priority server, and fail-closed "block"
+// when all servers fail remain immediate.
+func (s *monitorState) resolve(group HealthGroup, candidate string) (chosen string, next priorityState, confirming bool) {
+	if s == nil || group.Mode != "priority" {
+		return candidate, priorityState{}, false
+	}
+	if candidate == "block" {
+		return "block", priorityState{}, false
+	}
+	candIdx, candMember := memberByTag(group, candidate)
+	if candIdx < 0 {
+		return candidate, priorityState{}, false
+	}
+	prev := s.priority[group.Tag]
+	activeIdx := memberIndex(group, prev.activeID, prev.activeTag)
+	if activeIdx >= 0 && candIdx > activeIdx {
+		failures := prev.failures + 1
+		if failures < priorityFailoverThreshold {
+			return prev.activeTag, priorityState{activeID: prev.activeID, activeTag: prev.activeTag, failures: failures}, true
+		}
+	}
+	return candidate, priorityState{activeID: candMember.ID, activeTag: candMember.Tag}, false
+}
+
+func (s *monitorState) commit(group HealthGroup, chosen string, next priorityState, applyErr error) {
+	if s == nil || group.Mode != "priority" {
+		return
+	}
+	prev := s.priority[group.Tag]
+	if applyErr != nil && chosen != prev.activeTag {
+		return
+	}
+	if next.activeTag == "" {
+		delete(s.priority, group.Tag)
+		return
+	}
+	s.priority[group.Tag] = next
+}
+
 // Four probe workers consume a deterministic round-robin queue. A single API
 // worker applies complete groups in readiness order while other probes run.
 // The function joins both workers before returning, including on cancellation.
 func monitorCycle(ctx context.Context, manifest HealthManifest, probe func(context.Context, HealthManifest, HealthMember, string) ProbeResult, apply func(context.Context, string, string, string) error) error {
+	_, err := monitorCycleWithState(ctx, manifest, nil, probe, apply)
+	return err
+}
+
+func monitorCycleWithState(ctx context.Context, manifest HealthManifest, state *monitorState, probe func(context.Context, HealthManifest, HealthMember, string) ProbeResult, apply func(context.Context, string, string, string) error) (bool, error) {
 	jobs := map[string]*monitorJob{}
 	order := []string{}
 	pending := make([]int, len(manifest.Groups))
@@ -121,28 +206,42 @@ func monitorCycle(ctx context.Context, manifest HealthManifest, probe func(conte
 	for i := range values {
 		values[i] = map[string]ProbeResult{}
 	}
-	type choice struct{ group, tag string }
+	type choice struct {
+		group     HealthGroup
+		candidate string
+	}
+	type applyOutcome struct {
+		confirming bool
+		err        error
+	}
 	ready := make(chan choice, len(pending))
-	applied := make(chan error, 1)
+	applied := make(chan applyOutcome, 1)
 	go func() {
 		failed := false
+		confirming := false
 		for next := range ready {
 			if ctx.Err() != nil {
 				continue
 			}
-			if err := apply(ctx, manifest.API, next.group, next.tag); err != nil {
+			chosen, nextState, held := state.resolve(next.group, next.candidate)
+			err := apply(ctx, manifest.API, next.group.Tag, chosen)
+			if err != nil {
 				failed = true
+			}
+			state.commit(next.group, chosen, nextState, err)
+			if held {
+				confirming = true
 			}
 		}
 		if ctx.Err() != nil {
-			applied <- ctx.Err()
+			applied <- applyOutcome{err: ctx.Err()}
 		} else if failed {
-			applied <- errors.New("cannot update server selection")
+			applied <- applyOutcome{confirming: confirming, err: errors.New("cannot update server selection")}
 		} else {
-			applied <- nil
+			applied <- applyOutcome{confirming: confirming}
 		}
 	}()
-	queue := func(g int) { group := manifest.Groups[g]; ready <- choice{group.Tag, SelectMember(group, values[g])} }
+	queue := func(g int) { group := manifest.Groups[g]; ready <- choice{group, SelectMember(group, values[g])} }
 	queued := make([]bool, len(pending))
 	tryQueue := func(g int) {
 		if queued[g] {
@@ -182,5 +281,6 @@ func monitorCycle(ctx context.Context, manifest HealthManifest, probe func(conte
 		}
 	}
 	close(ready)
-	return <-applied
+	outcome := <-applied
+	return outcome.confirming, outcome.err
 }

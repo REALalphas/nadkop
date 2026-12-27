@@ -35,8 +35,20 @@ with reserved bits is rejected, including nested settings.
 A group has `block` selected before the first probe and when all its servers fail.
 A missing single nodeRef blocks applying; a missing group member
 is skipped in selection. Priority picks the first available, ping/URL the lowest
-HTTP latency with order-based tie-breaking. Probes time out after 5 seconds,
-up to four at once; the pause after a cycle is 15 seconds. There is no direct fallback outlet.
+HTTP latency with order-based tie-breaking. Once a priority group has an active server,
+failing over to a lower-priority server requires two consecutive failed cycles (with a
+5-second confirmation pause before the recheck); recovery to a higher-priority server
+and fail-closed `block` on total failure are immediate. Probes accept HTTP 2xx without
+following redirects, time out after 5 seconds, and run up to four at once; the normal
+pause after a cycle is 15 seconds. There is no direct fallback outlet.
+
+The default probe URL (`https://connectivitycheck.gstatic.com/generate_204`) checks basic
+connectivity only and can return HTTP 204 from exit regions unsupported by geo-restricted
+APIs (for example Google AI / Gemini). In `ping` mode, lowest-latency selection may prefer
+nodes geographically closest to restricted regions. For region-sensitive rules, use
+`priority` mode ordered with supported exit regions only, or `url` mode with a custom
+endpoint that returns HTTP 2xx only from supported regions (non-2xx responses such as
+302/400/403/451 mark a server unavailable).
 
 Sets expand from the loaded geodatabase pair. An unsupported set, a missing
 database, or regexp/keyword for Zapret blocks applying. Pair updates check
