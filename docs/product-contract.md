@@ -82,6 +82,22 @@ may match by sniffing, other connections by IP; a hidden
 encrypted name without local DNS cannot be recovered. This is a mechanism boundary
 that tests must not present as traffic-decryption support.
 
+Xray's internal DNS (`__nadkop:dns-upstream`) always uses `direct` to `dnsUpstream`
+so proxy server domain names can bootstrap and `.lan`/`.local`/`.home.arpa` stay
+reachable without assuming a single global VPN outbound. Whenever any active rule
+uses IP/CIDR, `geoip:*`, or `mixed:*`, routing uses `IPOnDemand`: evaluating an
+IP rule ahead of a later `proxy` domain rule resolves that domain via `dnsUpstream`
+(default `127.0.0.1`, router dnsmasq / ISP DNS), leaking the queried hostname and
+routing it `direct`/`zapret` if an earlier `direct`/`zapret` IP rule matches a
+returned edge or anycast IP. Non-IP DNS queries forwarded with `nonIPQuery: "skip"`
+(such as `TXT`, `SRV`, `CNAME`, `MX`, `PTR`) also go directly to `dnsUpstream` so
+standard LAN and service lookups keep working. Place `proxy` domain rules above
+IP/`geoip:*`/`mixed:*` rules so `IPOnDemand` skips upstream DNS for proxied domains,
+and configure `dnsUpstream` (or router dnsmasq) to use a trusted non-ISP/encrypted
+resolver when ISP DNS visibility is a concern. Diagnostics emit a non-fatal warning
+on the `routes` check step and in runtime diagnostics (`runtime-ipondemand`) when an
+active IP rule precedes a `proxy` domain rule.
+
 ## Applying and OpenWrt interaction
 
 Reserved: inet nadkop, NFQUEUE 200, bit 0x10000, routing table 100,

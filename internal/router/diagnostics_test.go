@@ -126,3 +126,131 @@ func TestDiagnosticDirectOnlySkipsZapret(t *testing.T) {
 		t.Fatalf("direct-only: %+v", report)
 	}
 }
+
+func TestDiagnosticRoutesWarnsOnEarlyIPBeforeProxyDomain(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rules     string
+		wantState string
+	}{
+		{
+			name:      "direct-ip-before-proxy-domain",
+			rules:     `[{"ips":["203.0.113.0/24"],"action":"direct"},{"domains":["googleapis.com"],"action":"proxy","node":"local/exit"}]`,
+			wantState: "warning",
+		},
+		{
+			name:      "proxy-domain-before-direct-ip",
+			rules:     `[{"domains":["googleapis.com"],"action":"proxy","node":"local/exit"},{"ips":["203.0.113.0/24"],"action":"direct"}]`,
+			wantState: "ok",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := fixture(t)
+			if err := os.MkdirAll(b.runtime, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(b.nodes, []byte(`[{"tag":"exit","protocol":"socks","settings":{"servers":[{"address":"127.0.0.1","port":2080}]}}]`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg := `{"sources":[{"name":"local","file":` + `"` + b.nodes + `"` + `}],"rules":` + tc.rules + `}`
+			if err := os.WriteFile(b.config, []byte(cfg), 0600); err != nil {
+				t.Fatal(err)
+			}
+			report := b.diagnose(context.Background(), func(_ context.Context, name string, _ ...string) ([]byte, error) {
+				if filepath.Base(name) == "ubus" {
+					return []byte(`{}`), nil
+				}
+				return nil, nil
+			})
+			if !report.OK || len(report.Steps) != 7 {
+				t.Fatalf("expected non-fatal 7-step report: %+v", report)
+			}
+			if report.Steps[2].ID != "routes" || report.Steps[2].State != tc.wantState {
+				t.Fatalf("unexpected routes step: %+v", report.Steps[2])
+			}
+			if tc.wantState == "warning" && !strings.Contains(report.Steps[2].Detail, "IPOnDemand") {
+				t.Fatalf("warning missing IPOnDemand explanation: %+v", report.Steps[2])
+			}
+			if report.Steps[3].ID != "xray" || report.Steps[3].State != "ok" {
+				t.Fatalf("subsequent xray step should still succeed: %+v", report.Steps[3])
+			}
+		})
+	}
+}
+
+func TestRuntimeDiagnosticsReflectIPOnDemandRisk(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		runtimeJSON string
+		wantWarn    bool
+	}{
+		{
+			name:        "safe-runtime",
+			runtimeJSON: `{"transparent":{"enabled":true,"interfaces":["br-lan"],"port":12345,"dnsPort":1053,"dnsUpstream":"127.0.0.1"},"socksPort":1080}`,
+			wantWarn:    false,
+		},
+		{
+			name:        "risky-runtime",
+			runtimeJSON: `{"transparent":{"enabled":true,"interfaces":["br-lan"],"port":12345,"dnsPort":1053,"dnsUpstream":"127.0.0.1"},"socksPort":1080,"ipOnDemandRisk":{"ipRule":1,"ipAction":"direct","proxyRule":2}}`,
+			wantWarn:    true,
+		},
+		{
+			name:        "tampered-risk-ignored",
+			runtimeJSON: `{"transparent":{"enabled":false},"socksPort":1080,"ipOnDemandRisk":{"ipRule":1,"ipAction":"bogus-secret","proxyRule":2}}`,
+			wantWarn:    false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := fixture(t)
+			current := filepath.Join(b.runtime, "current")
+			if err := os.MkdirAll(current, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(current, "xray.json"), []byte(`{}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(current, "runtime.json"), []byte(tc.runtimeJSON), 0600); err != nil {
+				t.Fatal(err)
+			}
+			run := func(_ context.Context, name string, args ...string) ([]byte, error) {
+				text := strings.Join(args, " ")
+				switch filepath.Base(name) {
+				case "ubus":
+					return []byte(`{"nadkop":{"instances":{"xray":{"running":true,"pid":1}}}}`), nil
+				case "nft":
+					if strings.Contains(text, "PodkopTable") {
+						return nil, errors.New("missing")
+					}
+					if strings.Contains(text, "fw4 input") {
+						return []byte(`iifname { "br-lan" } meta mark & 0x10000 == 0x10000 accept comment "nadkop-tproxy"`), nil
+					}
+					return []byte(`chain prerouting {}`), nil
+				case "ip":
+					if strings.Contains(text, "-j") && strings.Contains(text, "rule") {
+						return []byte(`[{"priority":10000,"table":"100","fwmark":"0x10000","fwmask":"0x10000"}]`), nil
+					}
+					if strings.Contains(text, "-j") && strings.Contains(text, "route") {
+						return []byte(`[{"table":100,"type":"local","dst":"default","dev":"lo"}]`), nil
+					}
+					return nil, nil
+				}
+				return nil, nil
+			}
+			status := b.statusWith(context.Background(), run, filepath.Join(b.runtime, "missing-queue")).(map[string]any)
+			checks := status["runtimeChecks"].([]diagnosticStep)
+			var found *diagnosticStep
+			for i := range checks {
+				if checks[i].ID == "runtime-ipondemand" {
+					found = &checks[i]
+				}
+			}
+			if tc.wantWarn {
+				if found == nil || found.State != "warning" || !strings.Contains(found.Detail, "IPOnDemand") || !strings.Contains(found.Detail, "127.0.0.1") {
+					t.Fatalf("expected runtime-ipondemand warning, got %+v", checks)
+				}
+			} else if found != nil {
+				t.Fatalf("unexpected runtime-ipondemand check: %+v", found)
+			}
+		})
+	}
+}
