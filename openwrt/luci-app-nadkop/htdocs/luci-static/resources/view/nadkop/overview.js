@@ -563,12 +563,12 @@ return view.extend({
    return signature + ':' + occurrence;
   }
   function ruleView(rule) {
-   if (!ruleViews.has(rule)) ruleViews.set(rule, { collapsed:savedRuleViews[ruleViewKey(rule,config.rules.indexOf(rule))] === true, serversCollapsed:savedServerViews[ruleViewKey(rule,config.rules.indexOf(rule))] === true, editing:false, draft:'' });
+   if (!ruleViews.has(rule)) ruleViews.set(rule, { collapsed:savedRuleViews[ruleViewKey(rule,config.rules.indexOf(rule))] !== false, serversCollapsed:savedServerViews[ruleViewKey(rule,config.rules.indexOf(rule))] !== false, editing:false, draft:'' });
    return ruleViews.get(rule);
   }
   function rememberRuleViews() {
    var next = {}, serverNext = {};
-   config.rules.forEach(function(rule,index) { var state=ruleView(rule),key=ruleViewKey(rule,index);if (state.collapsed) next[key] = true; if(state.serversCollapsed)serverNext[key]=true; });
+   config.rules.forEach(function(rule,index) { var state=ruleView(rule),key=ruleViewKey(rule,index);if (!state.collapsed) next[key] = false; if(!state.serversCollapsed)serverNext[key]=false; });
    savedRuleViews = next; savedServerViews=serverNext;
    try { localStorage.setItem('nadkop.rules.collapsed.v1',JSON.stringify(next)); localStorage.setItem('nadkop.servers.collapsed.v1',JSON.stringify(serverNext)); } catch (e) {}
   }
@@ -587,12 +587,12 @@ return view.extend({
    var index=config.rules.indexOf(rule);if(index<0)return;
    var section=ruleBox.querySelector('[data-rule-index="'+index+'"]');if(!section)return;
    var list=section.querySelector('.nk-rule-servers');if(!list)return;
-   var collapsed=ruleView(rule).serversCollapsed,preferred=preferredServerIndex(rule);
+   var multiple=list.children.length>1,collapsed=multiple&&ruleView(rule).serversCollapsed,preferred=preferredServerIndex(rule);
    list.setAttribute('data-collapsed',String(collapsed));
    Array.from(list.children).forEach(function(row,i){
     row.hidden=collapsed&&i!==preferred;
-    var position=row.querySelector('.nk-server-position'),label=collapsed&&list.children.length>1?(i+1)+' of '+list.children.length:String(i+1);
-    position.textContent=label;position.setAttribute('aria-label',collapsed&&list.children.length>1?'Server '+label:'Order '+(i+1));
+    var position=row.querySelector('.nk-server-position'),label=collapsed?(i+1)+' of '+list.children.length:String(i+1);
+    position.textContent=label;position.setAttribute('aria-label',collapsed?'Server '+label:'Order '+(i+1));
    });
   }
   function probeKey(rule) { return JSON.stringify([ruleRefs(rule),(rule.selection || {}).mode || 'priority',(rule.selection || {}).url || '']); }
@@ -973,9 +973,10 @@ return view.extend({
       var label=state.serversCollapsed?'Expand server list':'Collapse server list';ev.currentTarget.setAttribute('aria-label',label);ev.currentTarget.title=label;ev.currentTarget.setAttribute('aria-expanded',String(!state.serversCollapsed));
       ev.currentTarget.replaceChildren(picker.icon(state.serversCollapsed?'chevron-down':'chevron-up'));
      }},[picker.icon(state.serversCollapsed?'chevron-down':'chevron-up')]):'';
+    var serversCollapsed = chosen.length > 1 && state.serversCollapsed;
     var drop = r.action === 'proxy' && chosen.length ? E('div', { 'class': 'nk-dropzone nk-rule-server-list', 'data-rule-drop': String(i) }, [
-     listToggle, E('ol', { 'class':'nk-rule-servers',id:'nk-rule-servers-'+i,'data-collapsed':String(state.serversCollapsed) }, chosen.map(function(server, memberIndex) {
-      return E('li', {hidden:state.serversCollapsed&&memberIndex!==preferredServerIndex(r)?'':null}, [E('span',{'class':'nk-server-position','aria-label':state.serversCollapsed&&chosen.length>1?'Server '+(memberIndex+1)+' of '+chosen.length:'Order '+(memberIndex+1)},[state.serversCollapsed&&chosen.length>1?(memberIndex+1)+' of '+chosen.length:String(memberIndex+1)]),picker.card(server, { emojiStyle:config.picker.emojiStyle, draggable:!!server.id, onDragEnd:clearDropState,
+     listToggle, E('ol', { 'class':'nk-rule-servers',id:'nk-rule-servers-'+i,'data-collapsed':String(serversCollapsed) }, chosen.map(function(server, memberIndex) {
+      return E('li', {hidden:serversCollapsed&&memberIndex!==preferredServerIndex(r)?'':null}, [E('span',{'class':'nk-server-position','aria-label':serversCollapsed?'Server '+(memberIndex+1)+' of '+chosen.length:'Order '+(memberIndex+1)},[serversCollapsed?(memberIndex+1)+' of '+chosen.length:String(memberIndex+1)]),picker.card(server, { emojiStyle:config.picker.emojiStyle, draggable:!!server.id, onDragEnd:clearDropState,
        hideSource:true, trailing:probeBadge(r,server.id), isBusy:function() {return busy;},
        controls:chosen.length>1?[
         E('button', {type:'button','class':'cbi-button cbi-button-neutral nk-move-server','data-move-server':'up',disabled:memberIndex===0 ? '' : null,'aria-label':'Move up server ' + (memberIndex+1),click:function(ev){moveServer(i,memberIndex,memberIndex-1,ev.currentTarget);}}, [picker.icon('arrow-up')]),
@@ -1093,7 +1094,8 @@ return view.extend({
   var tabs = [
    ['rules', 'Rules', [E('p',{'class':'nk-rule-priority'},['When conditions match, the first rule from the top applies.']),E('div', { 'class': 'nk-workspace' }, [
     E('div', { 'class': 'nk-rule-list' }, [ruleBox, button('Add rule', function() {
-     config.rules.push({ domains: [], action: 'direct' }); selectedRule = config.rules.length - 1; changed(); rules(); renderPool();
+     var rule = { domains: [], action: 'direct' };
+     config.rules.push(rule); ruleView(rule).collapsed = false; selectedRule = config.rules.length - 1; changed(); rules(); renderPool();
     })]), serverPool
    ])]],
    ['sources', 'Subscriptions', [

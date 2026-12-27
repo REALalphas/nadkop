@@ -105,6 +105,12 @@ try {
  assert.equal(await pool.locator('.nk-server-card').count(), 4);
  assert.equal(await poolCard(ids[0]).locator('.nk-flag img').getAttribute('src'), '/luci-static/resources/nadkop/flags/nl.svg');
  assert.equal(await rule(2).locator('.nk-server-card.is-missing').count(), 1);
+ assert.deepEqual(await page.locator('.nk-rule-toggle').evaluateAll(els => els.map(el => el.getAttribute('aria-expanded'))), ['false', 'false', 'false'], 'rules should start collapsed');
+ assert.equal(await rule(0).locator('.nk-rule-body').isVisible(), false);
+ assert.equal(await rule(1).locator('.nk-rule-body').isVisible(), false);
+ assert.equal(await rule(2).locator('.nk-rule-body').isVisible(), false);
+ await rule(0).getByRole('button',{name:'Expand Rule 1',exact:true}).click();
+ await rule(1).getByRole('button',{name:'Expand Rule 2',exact:true}).click();
  await rule(0).locator('.nk-rule-body').hover();
  assert.deepEqual(await rule(0).locator('.nk-rule-header-actions>button').evaluateAll(els=>els.map(el=>getComputedStyle(el).opacity)),['0','0','0','0'],'header actions remain visible');
  assert.equal(await rule(0).locator('.nk-rule-rename').evaluate(el=>getComputedStyle(el).opacity),'0');
@@ -182,7 +188,8 @@ try {
  assert.equal(await rule(0).locator('.nk-rule-body').isVisible(), false, 'refresh expanded collapsed rule');
  await page.evaluate(() => window.render(window.config));
  assert.equal(await rule(0).locator('.nk-rule-body').isVisible(), false, 'view reload lost collapse preference');
- assert.equal(await rule(1).locator('.nk-rule-body').isVisible(), true, 'default rule is collapsed');
+ assert.equal(await rule(1).locator('.nk-rule-body').isVisible(), true, 'view reload lost expanded preference');
+ assert.equal(await rule(2).locator('.nk-rule-body').isVisible(), false, 'untouched rule should remain collapsed');
  await rule(0).getByRole('button', { name:'Expand Rule 1', exact:true }).click();
  await rule(0).locator('.nk-rule-head').hover();
  await rule(0).getByRole('button', { name:'Rename Rule 1', exact:true }).click();
@@ -252,7 +259,12 @@ try {
  await page.keyboard.press('Enter');
  assert.deepEqual(await page.evaluate(() => window.config.rules[1].nodeRefs), [ids[0], ids[1]]);
  assert.equal(await rule(0).getByLabel('Server selection', { exact:true }).count(), 0, 'single server shows check selector');
+ assert.equal(await rule(0).locator('.nk-rule-servers').getAttribute('data-collapsed'), 'false', 'single server list should not be marked collapsed');
  assert.equal(await rule(1).getByLabel('Server selection', { exact:true }).inputValue(), 'priority');
+ assert.equal(await rule(1).getByRole('button', { name:'Expand server list', exact:true }).getAttribute('aria-expanded'), 'false', 'multi-server list should start collapsed');
+ assert.equal(await rule(1).locator('.nk-rule-servers>li:visible').count(), 1, 'multi-server list should show one server while collapsed');
+ assert.deepEqual(await rule(1).locator('.nk-rule-servers>li:visible .nk-server-position').allTextContents(), ['1 of 2']);
+ await rule(1).getByRole('button', { name:'Expand server list', exact:true }).click();
  assert.deepEqual(await rule(1).locator('.nk-server-position').allTextContents(),['1','2']);
  for (const name of ['Remove server from rule','Move down server 1','Move up server 2']) {
   assert.ok(await rule(1).getByRole('button',{name,exact:true}).first().locator('svg.nk-icon').count());
@@ -340,6 +352,9 @@ try {
 
  await rule(1).getByRole('button',{name:'Expand server list',exact:true}).click();
  assert.equal(await rule(1).locator('.nk-rule-servers>li:visible').count(),2);
+ await page.evaluate(() => window.render(window.config));
+ assert.equal(await rule(1).getByRole('button',{name:'Collapse server list',exact:true}).getAttribute('aria-expanded'),'true');
+ assert.equal(await rule(1).locator('.nk-rule-servers>li:visible').count(),2,'reload lost expanded server list preference');
  await page.getByRole('searchbox', { name: 'Search connections' }).fill('HELSINKI');
  assert.equal(await pool.locator('.nk-server-card').count(), 1);
  await page.getByRole('searchbox', { name: 'Search connections' }).fill('Netherlands');
@@ -411,6 +426,8 @@ try {
  assert.equal(await rule(0).locator('.is-missing').count(), 1, 'bound missing card was lost');
  assert.equal(await poolCard(ids[1]).count(), 1, 'pinned card was lost');
  await page.getByRole('button', {name:'Add rule', exact:true}).click();
+ assert.equal(await rule(3).locator('.nk-rule-toggle').getAttribute('aria-expanded'), 'true', 'newly added rule should open expanded');
+ assert.equal(await rule(3).locator('.nk-rule-body').isVisible(), true);
  await rule(3).locator('.nk-rule-head').hover();
  await rule(3).locator('.nk-rule-delete').click();
  assert.equal(await page.getByRole('dialog').count(), 1);
