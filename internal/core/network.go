@@ -37,6 +37,46 @@ type RuntimeSettings struct {
 	Zapret              bool                `json:"zapret"`
 	WANInterface        string              `json:"wanInterface,omitempty"`
 	UpdateIntervalHours int                 `json:"updateIntervalHours"`
+	IPOnDemandRisk      *IPOnDemandRisk     `json:"ipOnDemandRisk,omitempty"`
+}
+
+type IPOnDemandRisk struct {
+	IPRule    int    `json:"ipRule"`
+	IPAction  string `json:"ipAction"`
+	ProxyRule int    `json:"proxyRule"`
+}
+
+// Warning returns a non-secret, actionable explanation when an IP-based rule
+// precedes a proxy domain rule under Xray's IPOnDemand strategy.
+func (r *IPOnDemandRisk) Warning(transparent TransparentSettings) string {
+	if r == nil || r.IPRule <= 0 || r.ProxyRule <= r.IPRule {
+		return ""
+	}
+	switch r.IPAction {
+	case "direct", "zapret", "block", "proxy":
+	default:
+		return ""
+	}
+	dnsDesc := "direct system DNS"
+	remediation := "Move proxy domain rules above IP rules unless early IP precedence is intentional."
+	if transparent.Enabled {
+		upstream := transparent.DNSUpstream
+		if _, err := netip.ParseAddr(upstream); err != nil {
+			upstream = "127.0.0.1"
+		}
+		dnsDesc = fmt.Sprintf("direct dnsUpstream (%s)", upstream)
+		remediation = "Move proxy domain rules above IP rules, or configure dnsUpstream (or router dnsmasq) to use a trusted non-ISP/encrypted resolver."
+	}
+	if r.IPAction == "direct" || r.IPAction == "zapret" {
+		return fmt.Sprintf(
+			"Rule %d (%s IP/CIDR or geoip/mixed set) precedes proxy domain rule %d: under IPOnDemand, evaluating rule %d resolves later domains via %s, leaking hostnames to upstream/ISP DNS and routing them %s if a returned edge/anycast IP matches. %s",
+			r.IPRule, r.IPAction, r.ProxyRule, r.IPRule, dnsDesc, r.IPAction, remediation,
+		)
+	}
+	return fmt.Sprintf(
+		"Rule %d (%s IP/CIDR or geoip/mixed set) precedes proxy domain rule %d: under IPOnDemand, evaluating rule %d resolves later domains via %s, leaking hostnames to upstream/ISP DNS. %s",
+		r.IPRule, r.IPAction, r.ProxyRule, r.IPRule, dnsDesc, remediation,
+	)
 }
 
 var interfacePattern = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,15}$`)

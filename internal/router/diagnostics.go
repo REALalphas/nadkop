@@ -62,6 +62,17 @@ func (r *diagnosticReport) skip(id, detail string) {
 	}
 }
 
+func (r *diagnosticReport) warn(id, detail string) {
+	if r == nil {
+		return
+	}
+	for i := range r.Steps {
+		if r.Steps[i].ID == id {
+			r.Steps[i].State, r.Steps[i].Detail = "warning", detail
+		}
+	}
+}
+
 // Each result is tied to an executed check. Failures keep earlier results and
 // mark dependent checks skipped. Command output and credentials are not returned.
 func (b backend) diagnose(ctx context.Context, run commandRunner) diagnosticReport {

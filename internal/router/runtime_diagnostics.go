@@ -93,6 +93,11 @@ func (b backend) runtimeChecks(ctx context.Context, run commandRunner, instances
 	} else {
 		add("runtime-lan", "LAN and DNS routing", "info", "Transparent routing is not applied. Enable it and select LAN devices in settings.")
 	}
+	if err == nil {
+		if warning := plan.IPOnDemandRisk.Warning(plan.Transparent); warning != "" {
+			add("runtime-ipondemand", "Rule order and DNS", "warning", warning)
+		}
+	}
 	if podkop := detectPodkop(ctx, run); podkop.Present() {
 		if podkop.Active() {
 			needZapret := applied && zapretRequired

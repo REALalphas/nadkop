@@ -164,10 +164,29 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 	}
 
 	expand := compileExpander(db, c.Rules)
+	var firstDirectOrZapretIPRule, firstAnyIPRule int
+	var firstDirectOrZapretIPAction, firstAnyIPAction string
+	var ipOnDemandRisk *IPOnDemandRisk
 	for ruleIndex, r := range c.Rules {
 		domains, ips, err := ruleMatchesWith(r, expand)
 		if err != nil {
 			return Artifacts{}, err
+		}
+		ruleNum := ruleIndex + 1
+		if r.Action == "proxy" && len(domains) > 0 {
+			if firstDirectOrZapretIPRule > 0 && (ipOnDemandRisk == nil || (ipOnDemandRisk.IPAction != "direct" && ipOnDemandRisk.IPAction != "zapret")) {
+				ipOnDemandRisk = &IPOnDemandRisk{IPRule: firstDirectOrZapretIPRule, IPAction: firstDirectOrZapretIPAction, ProxyRule: ruleNum}
+			} else if firstAnyIPRule > 0 && ipOnDemandRisk == nil {
+				ipOnDemandRisk = &IPOnDemandRisk{IPRule: firstAnyIPRule, IPAction: firstAnyIPAction, ProxyRule: ruleNum}
+			}
+		}
+		if len(ips) > 0 {
+			if firstAnyIPRule == 0 {
+				firstAnyIPRule, firstAnyIPAction = ruleNum, r.Action
+			}
+			if (r.Action == "direct" || r.Action == "zapret") && firstDirectOrZapretIPRule == 0 {
+				firstDirectOrZapretIPRule, firstDirectOrZapretIPAction = ruleNum, r.Action
+			}
 		}
 		tag := r.Action
 		if tag == "proxy" && len(r.NodeRefs) > 1 {
@@ -260,7 +279,7 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 	z, _ := json.MarshalIndent(args, "", "  ")
 	zapret := len(hosts)+len(zapretIPs) > 0
 	nft, input := networkNFT(c, zapret)
-	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours})
+	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, IPOnDemandRisk: ipOnDemandRisk})
 	if err != nil {
 		return Artifacts{}, err
 	}

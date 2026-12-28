@@ -487,6 +487,13 @@ func (b backend) prepareSteps(ctx context.Context, c core.Config, nodes []core.N
 	if err != nil {
 		return "", err
 	}
+	if report != nil {
+		if plan, planErr := readRuntime(dir); planErr == nil {
+			if warning := plan.IPOnDemandRisk.Warning(plan.Transparent); warning != "" {
+				report.warn("routes", fmt.Sprintf("Rules: %d. %s", len(c.Rules), warning))
+			}
+		}
+	}
 	if err = report.step("xray", "Configuration accepted", func() error {
 		if _, err := run(ctx, "/usr/bin/xray", "run", "-test", "-config", filepath.Join(dir, "xray.json")); err != nil {
 			return errors.New("Xray rejected configuration; check node settings")
