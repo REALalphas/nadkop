@@ -10,9 +10,12 @@ or drag handles. Domains, IP/CIDR ranges and geodata sets within a rule are
 alternatives. Each condition can be disabled while keeping its saved values.
 
 Choose Direct, VPN, Block or Zapret. VPN rules use one server or a group. Groups
-can choose the first available server or the server with the lowest measured
-HTTP latency. The URL mode lets you choose the probe endpoint. Failed groups
-block traffic rather than silently switching to a direct connection.
+can choose the first available server (priority order, requiring two consecutive
+failed checks before switching down to a fallback) or the server with the lowest
+measured HTTP latency. The URL mode lets you choose a custom HTTP 2xx probe
+endpoint—useful for excluding geo-restricted exits that still pass the default
+connectivity check. Failed groups block traffic rather than silently switching to
+a direct connection.
 
 The server picker supports search, subscription filters, pins and ordering.
 Country flags are bundled with the app and served locally; system emoji provide

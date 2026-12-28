@@ -992,8 +992,9 @@ return view.extend({
     var selection = chosen.length>1 ? field('Server selection', select((r.selection || {}).mode || 'priority', [
      ['priority','By availability: 1 → last'],['ping','Ping test'],['url','URL test']
     ],function(value){r.selection=r.selection||{};r.selection.mode=value;if(value==='url'&&!r.selection.url)r.selection.url='https://connectivitycheck.gstatic.com/generate_204';changed();rules();checkRule(r);}),
-     'First available or fastest server. See diagnostics for details.') : '';
-    var testURL = chosen.length>1 && r.selection && r.selection.mode==='url' ? field('Check URL',input(r.selection.url || '',function(value){r.selection.url=value;changed();checkRule(r,600);},'url')) : '';
+     'First available (switches down after 2 failed checks) or fastest server. For geo-restricted services, use priority order with supported regions or URL test.') : '';
+    var testURL = chosen.length>1 && r.selection && r.selection.mode==='url' ? field('Check URL',input(r.selection.url || '',function(value){r.selection.url=value;changed();checkRule(r,600);},'url'),
+     'Must return HTTP 2xx without redirect; use a region-aware endpoint to exclude geo-blocked exits.') : '';
     var addServer = E('button', { type:'button', 'class':'cbi-button cbi-button-neutral nk-action', 'data-choose-rule':String(i),
      click:function() { chooseRule(i); } }, [picker.icon('server'), chosen.length ? 'Add server' : 'Select server']);
     var refreshServers=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-action nk-server-refresh',

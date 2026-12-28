@@ -19,6 +19,12 @@ const DefaultProbeURL = "https://connectivitycheck.gstatic.com/generate_204"
 const HealthAPIPort = 61080
 const HealthSOCKSPort = 61081
 
+const (
+	priorityFailoverThreshold = 2
+	monitorCyclePause         = 15 * time.Second
+	monitorConfirmPause       = 5 * time.Second
+)
+
 type HealthMember struct {
 	ID  string `json:"id"`
 	Tag string `json:"tag"`
@@ -119,6 +125,7 @@ func Monitor(ctx context.Context, path string) error {
 	// Keep status beside the resolved manifest, including OpenWrt runtime
 	// paths resolved through /var -> /tmp. This does not affect generation guards.
 	statusPath := filepath.Join(generation, "monitor-status.json")
+	hysteresis := newMonitorState()
 	for {
 		if ctx.Err() != nil || !active() {
 			return nil
@@ -149,7 +156,7 @@ func Monitor(ctx context.Context, path string) error {
 			}
 			return Probe(ctx, m, member, target)
 		}
-		err = MonitorCycle(cycleCtx, manifest, probe, func(ctx context.Context, api, group, tag string) error {
+		confirming, err := monitorCycleWithState(cycleCtx, manifest, hysteresis, probe, func(ctx context.Context, api, group, tag string) error {
 			callCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 			defer cancel()
 			// Service publication holds this same lock exclusively. Keep the
@@ -184,8 +191,13 @@ func Monitor(ctx context.Context, path string) error {
 		}
 		publish()
 		// procd gives each monitor a fixed generation. Pause starts only after
-		// every probe and API call has finished; no successful choice is cached.
-		timer := time.NewTimer(15 * time.Second)
+		// every probe and API call has finished; priority failover is confirmed
+		// after a shorter recheck pause before switching down to a fallback.
+		pause := monitorCyclePause
+		if confirming {
+			pause = monitorConfirmPause
+		}
+		timer := time.NewTimer(pause)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
