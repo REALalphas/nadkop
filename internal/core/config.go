@@ -264,11 +264,11 @@ func ReadConfig(r io.Reader) (Config, error) {
 			return c, ruleError(i, "action", "Select a rule action.")
 		}
 		for j, domain := range r.Domains {
-			domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
-			if !validDomain(domain) {
-				return c, ruleError(i, "domains", "Invalid domain \"%s\". Specify a bare site name without a path; use punycode for non-ASCII names.", domain)
+			normalized, ok := normalizeDomain(domain)
+			if !ok {
+				return c, ruleError(i, "domains", "Invalid domain \"%s\". Specify a site name (e.g. example.com or *.example.com) without a path; use punycode for non-ASCII names.", normalized)
 			}
-			r.Domains[j] = domain
+			r.Domains[j] = normalized
 		}
 		r.Domains = uniqueStrings(r.Domains)
 		stored.Name = r.Name
@@ -327,6 +327,24 @@ func ReadConfig(r io.Reader) (Config, error) {
 		}
 	}
 	return c, nil
+}
+
+func normalizeDomain(raw string) (string, bool) {
+	original := strings.ToLower(strings.TrimSpace(raw))
+	domain := original
+	switch {
+	case strings.HasPrefix(domain, "domain:"):
+		domain = strings.TrimPrefix(domain, "domain:")
+	case strings.HasPrefix(domain, "*."):
+		domain = strings.TrimPrefix(domain, "*.")
+	case strings.HasPrefix(domain, "."):
+		domain = strings.TrimPrefix(domain, ".")
+	}
+	domain = strings.TrimSuffix(domain, ".")
+	if !validDomain(domain) {
+		return original, false
+	}
+	return domain, true
 }
 
 func validDomain(s string) bool {

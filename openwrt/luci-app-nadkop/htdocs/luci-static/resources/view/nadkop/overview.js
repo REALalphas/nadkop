@@ -52,8 +52,16 @@ function button(text, action, primary) {
 }
 function words(text) {
  return text.split(/[\s,]+/).filter(Boolean).map(function(value) {
-  try { if (/^(?:https?:)?\/\//i.test(value)) return new URL(value.replace(/^\/\//,'https://')).hostname.toLowerCase(); } catch (e) {}
-  return value.replace(/^https?:\/\//i,'').split(/[/?#]/)[0].replace(/:\d+$/,'').toLowerCase();
+  var host = value;
+  if (/^(?:https?:)?\/\//i.test(value)) {
+   try { host = new URL(value.replace(/^\/\//,'https://')).hostname; }
+   catch (e) { host = value.replace(/^(?:https?:)?\/\//i,'').split(/[/?#]/)[0].replace(/:\d+$/,''); }
+  } else if (!/^domain:/i.test(value)) {
+   host = value.split(/[/?#]/)[0].replace(/:\d+$/,'');
+  }
+  host = host.toLowerCase();
+  var stripped = host.replace(/^(?:domain:|\*\.|\.)/,'').replace(/\.$/,'');
+  return stripped && /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(stripped) && stripped.indexOf('..') < 0 ? stripped : host;
  }).filter(Boolean);
 }
 
@@ -1041,7 +1049,7 @@ return view.extend({
      ]),
      E('div', { 'class':'nk-rule-body', id:'nk-rule-body-' + i, hidden:state.collapsed ? '' : null }, [
      matcherSwitches(r,i),
-     matcherField(r,i,'domains',field('Domains', domainEditor(r), 'Domains or links, one per line. Subdomains are included automatically.')),
+     matcherField(r,i,'domains',field('Domains', domainEditor(r), 'Domains or links, one per line. All nested subdomains (sub, sub.sub, etc.) are included automatically; *.example.com, .example.com, and domain:example.com normalize to example.com.')),
      matcherField(r,i,'ips',field('IP / CIDR',ipEditor(r))),matcherField(r,i,'sets',geoRuleField(r)),
      field('Action', E('div', { 'class': 'nk-rule-actions' }, [['direct', 'Direct'], ['zapret', 'Zapret'], ['proxy', 'VPN'], ['block', 'Block']].map(function(action) {
       var control = E('button', { type: 'button', 'data-rule-action':action[0],disabled:actionReason(r,action[0])?'':null,title:actionReason(r,action[0]), 'class': 'cbi-button ' + (r.action === action[0] ? 'cbi-button-action' : 'cbi-button-neutral') + ' nk-action' + (r.action === action[0] ? ' is-active' : ''),

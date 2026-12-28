@@ -21,7 +21,9 @@ limitations. See [installation](install.md) for supported targets and
 
 The first matching rule wins, including early-CIDR plus late-domain
 combinations. Domains, IPs, and sets in one rule are alternatives. Domains are normalized
-to lowercase and include subdomains; ASCII/punycode supported. IP/CIDR
+to lowercase (stripping an optional `*.`, leading `.`, `domain:`, or trailing `.`) and
+match the domain itself plus all nested subdomains (`sub`, `sub.sub`, etc.) in both Xray
+(`domain:`) and Zapret hostlists; ASCII/punycode supported. IP/CIDR
 is normalized for IPv4/IPv6. Nested and repeated domains are allowed: a broad early
 rule may intentionally shadow a later one. In LuCI, arrows reorder rules.
 
