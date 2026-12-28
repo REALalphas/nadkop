@@ -3,9 +3,12 @@ package router
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"nadkop/internal/core"
@@ -40,13 +43,313 @@ func Updater(ctx context.Context) error {
 			}
 			last = now
 			refreshCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-			err = (backend{configPath, nodesPath, runPath}).updateOnce(refreshCtx, Apply)
+			b := backend{configPath, nodesPath, runPath}
+			err = b.updateOnce(refreshCtx, b.refresh)
 			cancel()
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "nadkop: automatic refresh failed; inspect service status and configuration diagnostics")
 			}
 		}
 	}
+}
+
+func (b backend) refresh(ctx context.Context) error {
+	return b.refreshWith(ctx, core.LoadContext, command, startPreparedService)
+}
+
+func (b backend) refreshWith(
+	ctx context.Context,
+	load func(context.Context, core.Source) ([]core.Node, error),
+	run commandRunner,
+	start func(context.Context, string) error,
+) error {
+	unlock, err := b.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	c, nodes, err := b.loadWith(ctx, load)
+	if err != nil {
+		return err
+	}
+	dir, err := b.prepareSteps(ctx, c, nodes, run, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if dir != "" {
+			os.RemoveAll(dir)
+		}
+	}()
+	// Avoid restarting Xray on no-op periodic subscription refreshes so its
+	// in-memory FakeDNS mappings and active client connections stay intact.
+	if b.canSkipRestart(ctx, dir, run) {
+		return nil
+	}
+	if err := start(ctx, dir); err != nil {
+		return err
+	}
+	dir = ""
+	return nil
+}
+
+func (b backend) canSkipRestart(ctx context.Context, candidateDir string, run commandRunner) bool {
+	if _, err := os.Stat(b.networkJournal()); !os.IsNotExist(err) {
+		return false
+	}
+	currentDir, err := filepath.EvalSymlinks(filepath.Join(b.runtime, "current"))
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(currentDir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	if !sameGeneration(currentDir, candidateDir) {
+		return false
+	}
+	plan, err := readRuntime(candidateDir)
+	if err != nil {
+		return false
+	}
+	if !instancesHealthy(ctx, plan, currentDir, run) {
+		return false
+	}
+	if plan.Transparent.Enabled {
+		if _, err := run(ctx, "/usr/sbin/nft", "list", "chain", "inet", "nadkop", "prerouting"); err != nil {
+			return false
+		}
+		if plan.Transparent.KillSwitchEnabled() {
+			if _, err := run(ctx, "/usr/sbin/nft", "list", "chain", "inet", "nadkop", "forward_guard"); err != nil {
+				return false
+			}
+		}
+		for _, family := range []string{"-4", "-6"} {
+			if family == "-6" && !plan.Transparent.IPv6 {
+				continue
+			}
+			rule, route, err := policyState(ctx, family, run)
+			if err != nil || !rule || !route {
+				return false
+			}
+		}
+		chain, err := run(ctx, "/usr/sbin/nft", "list", "chain", "inet", "fw4", "input")
+		if err != nil || !strings.Contains(string(chain), `comment "nadkop-tproxy"`) {
+			return false
+		}
+	}
+	if plan.Zapret {
+		if _, err := run(ctx, "/usr/sbin/nft", "list", "chain", "inet", "nadkop", "postrouting"); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func instancesHealthy(ctx context.Context, plan core.RuntimeSettings, currentDir string, run commandRunner) bool {
+	data, err := run(ctx, "/bin/ubus", "call", "service", "list", `{"name":"nadkop"}`)
+	if err != nil {
+		return false
+	}
+	var services map[string]struct {
+		Instances map[string]struct {
+			Running bool     `json:"running"`
+			Command []string `json:"command"`
+		} `json:"instances"`
+	}
+	if json.Unmarshal(data, &services) != nil {
+		return false
+	}
+	instances := services["nadkop"].Instances
+	required := []string{"xray"}
+	if plan.Health {
+		required = append(required, "monitor")
+	}
+	if plan.Zapret {
+		required = append(required, "nfqws")
+	}
+	for _, name := range required {
+		instance, ok := instances[name]
+		if !ok || !instance.Running || !instanceUsesGeneration(name, instance.Command, currentDir) {
+			return false
+		}
+	}
+	return true
+}
+
+func instanceUsesGeneration(name string, command []string, currentDir string) bool {
+	if len(command) == 0 {
+		return true
+	}
+	switch name {
+	case "xray":
+		return flagDirMatches(command, "-config", currentDir)
+	case "monitor":
+		return flagDirMatches(command, "-manifest", currentDir)
+	case "nfqws":
+		checked := false
+		for _, arg := range command {
+			for _, prefix := range []string{"--hostlist=", "--ipset="} {
+				if strings.HasPrefix(arg, prefix) {
+					checked = true
+					resolved, err := filepath.EvalSymlinks(filepath.Dir(strings.TrimPrefix(arg, prefix)))
+					if err != nil || resolved != currentDir {
+						return false
+					}
+				}
+			}
+		}
+		return checked
+	default:
+		return true
+	}
+}
+
+func flagDirMatches(command []string, flagName, currentDir string) bool {
+	for i := 0; i < len(command)-1; i++ {
+		if command[i] == flagName {
+			resolved, err := filepath.EvalSymlinks(filepath.Dir(command[i+1]))
+			return err == nil && resolved == currentDir
+		}
+	}
+	return false
+}
+
+func sameGeneration(currentDir, candidateDir string) bool {
+	for name := range (core.Artifacts{}).Files() {
+		if name == "xray.json" || name == "health.json" {
+			continue
+		}
+		currentData, err := os.ReadFile(filepath.Join(currentDir, name))
+		if err != nil {
+			return false
+		}
+		candidateData, err := os.ReadFile(filepath.Join(candidateDir, name))
+		if err != nil {
+			return false
+		}
+		if !bytes.Equal(currentData, candidateData) {
+			return false
+		}
+	}
+	curHealth, err := os.ReadFile(filepath.Join(currentDir, "health.json"))
+	if err != nil {
+		return false
+	}
+	candHealth, err := os.ReadFile(filepath.Join(candidateDir, "health.json"))
+	if err != nil {
+		return false
+	}
+	curXray, err := os.ReadFile(filepath.Join(currentDir, "xray.json"))
+	if err != nil {
+		return false
+	}
+	candXray, err := os.ReadFile(filepath.Join(candidateDir, "xray.json"))
+	if err != nil {
+		return false
+	}
+	if len(curHealth) == 0 && len(candHealth) == 0 {
+		return bytes.Equal(curXray, candXray)
+	}
+	if len(curHealth) == 0 || len(candHealth) == 0 {
+		return false
+	}
+	// Multi-server configs mint a fresh random probe password per compile.
+	// Compare health.json and xray.json after blanking only that probe token.
+	curHealthNorm, curPass, ok := normalizeHealthJSON(curHealth)
+	if !ok {
+		return false
+	}
+	candHealthNorm, candPass, ok := normalizeHealthJSON(candHealth)
+	if !ok || !bytes.Equal(curHealthNorm, candHealthNorm) {
+		return false
+	}
+	curXrayNorm, ok := normalizeProbeXray(curXray, curPass)
+	if !ok {
+		return false
+	}
+	candXrayNorm, ok := normalizeProbeXray(candXray, candPass)
+	if !ok {
+		return false
+	}
+	return bytes.Equal(curXrayNorm, candXrayNorm)
+}
+
+func decodeJSONMap(raw []byte) (map[string]any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil || doc == nil {
+		return nil, false
+	}
+	var extra any
+	if dec.Decode(&extra) != io.EOF {
+		return nil, false
+	}
+	return doc, true
+}
+
+func normalizeHealthJSON(raw []byte) ([]byte, string, bool) {
+	doc, ok := decodeJSONMap(raw)
+	if !ok {
+		return nil, "", false
+	}
+	password, ok := doc["password"].(string)
+	if !ok || password == "" {
+		return nil, "", false
+	}
+	doc["password"] = ""
+	normalized, err := json.Marshal(doc)
+	if err != nil {
+		return nil, "", false
+	}
+	return normalized, password, true
+}
+
+func normalizeProbeXray(raw []byte, password string) ([]byte, bool) {
+	doc, ok := decodeJSONMap(raw)
+	if !ok {
+		return nil, false
+	}
+	inbounds, ok := doc["inbounds"].([]any)
+	if !ok {
+		return nil, false
+	}
+	found := 0
+	for _, item := range inbounds {
+		inbound, ok := item.(map[string]any)
+		if !ok || inbound["tag"] != "__nadkop:probe" {
+			continue
+		}
+		found++
+		settings, ok := inbound["settings"].(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		accounts, ok := settings["accounts"].([]any)
+		if !ok || len(accounts) == 0 {
+			return nil, false
+		}
+		for _, entry := range accounts {
+			account, ok := entry.(map[string]any)
+			if !ok {
+				return nil, false
+			}
+			pass, ok := account["pass"].(string)
+			if !ok || pass != password {
+				return nil, false
+			}
+			account["pass"] = ""
+		}
+	}
+	if found != 1 {
+		return nil, false
+	}
+	normalized, err := json.Marshal(doc)
+	if err != nil {
+		return nil, false
+	}
+	return normalized, true
 }
 
 func (b backend) updateOnce(ctx context.Context, refresh func(context.Context) error) error {
