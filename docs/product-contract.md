@@ -55,6 +55,7 @@ Sample settings (on top of sources/rules/default):
     "dnsPort": 1053,
     "dnsUpstream": "127.0.0.1",
     "ipv6": true,
+    "killSwitch": true,
     "bypass": []
   },
   "updateIntervalHours": 6
@@ -63,17 +64,24 @@ Sample settings (on top of sources/rules/default):
 
 Only inbound TCP/UDP packets of the selected LAN devices are intercepted, no
 router OUTPUT interception. DNS on TCP/UDP 53 is handled ahead of exclusions,
-including requests to the router IP or an external DNS. FakeDNS binds IP and name for
-protocol routing without HTTP/SNI. Pool addresses: 198.18.0.0/15 and fc00::/18.
-Plain Xray IP conditions resolve via real DNS; `lan`, `local`, `home.arpa`
-resolve via the plain upstream. The default is the router dnsmasq on
-127.0.0.1:53; its UCI configuration is untouched.
+including requests to the router IP or an external DNS. When `killSwitch` is
+enabled (default when omitted), SVCB (64) and HTTPS (65) DNS queries are dropped
+so clients cannot use real address hints or ECH to bypass FakeDNS and sniffing.
+FakeDNS binds IP and name for protocol routing without HTTP/SNI. Pool addresses:
+198.18.0.0/15 and fc00::/18; with `killSwitch` enabled and `default: "direct"`,
+unmapped FakeDNS pool addresses fall through to `block`. Plain Xray IP conditions
+resolve via real DNS; `lan`, `local`, `home.arpa` resolve via the plain upstream.
+The default is the router dnsmasq on 127.0.0.1:53; its UCI configuration is untouched.
 
 The router's own addresses, private networks, link-local, and multicast pass without Xray;
 extra exclusions go in bypass. DNS and FakeDNS pools are checked ahead of
 these exclusions. That means direct connections to private IPs do not fall
 under Xray rules. IPv6 is enabled together with its own policy route; with `ipv6:false`
 its TCP/UDP is blocked on the selected LAN devices to prevent bypass.
+When `killSwitch` is enabled (default), a `forward_guard` chain in `inet nadkop`
+(priority -10) drops any packet marked 0x10000 and any forwarded FakeDNS pool
+traffic from the selected LAN devices so packets cannot leak directly out WAN if
+policy routing is lost. Set `killSwitch: false` to disable these three guards.
 ICMP, ARP, and IPv6 NDP are not proxied. The dedicated TPROXY/DNS ports are closed to
 unmarked inbound connections outside loopback.
 

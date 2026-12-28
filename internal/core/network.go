@@ -22,7 +22,12 @@ type TransparentSettings struct {
 	DNSPort     int      `json:"dnsPort,omitempty"`
 	DNSUpstream string   `json:"dnsUpstream,omitempty"`
 	IPv6        bool     `json:"ipv6"`
+	KillSwitch  *bool    `json:"killSwitch,omitempty"`
 	Bypass      []string `json:"bypass,omitempty"`
+}
+
+func (t TransparentSettings) KillSwitchEnabled() bool {
+	return t.KillSwitch == nil || *t.KillSwitch
 }
 
 type RuntimeSettings struct {
@@ -108,18 +113,29 @@ func addTransparent(config map[string]any, c Config) {
 		"settings":       map[string]any{"address": t.DNSUpstream, "port": 53, "network": "tcp,udp", "followRedirect": true},
 		"streamSettings": map[string]any{"sockopt": map[string]any{"tproxy": "tproxy"}}}
 	config["inbounds"] = append(inbounds, transparent, dns)
-	config["outbounds"] = append(config["outbounds"].([]any), map[string]any{"tag": "__nadkop:dns", "protocol": "dns", "settings": map[string]any{"address": t.DNSUpstream, "port": 53, "nonIPQuery": "skip"}})
+	killSwitch := t.KillSwitchEnabled()
+	dnsSettings := map[string]any{"address": t.DNSUpstream, "port": 53, "nonIPQuery": "skip"}
+	if killSwitch {
+		dnsSettings["blockTypes"] = []int{64, 65}
+	}
+	config["outbounds"] = append(config["outbounds"].([]any), map[string]any{"tag": "__nadkop:dns", "protocol": "dns", "settings": dnsSettings})
 	routing := config["routing"].(map[string]any)
-	routing["rules"] = append([]any{
+	rules := append([]any{
 		map[string]any{"type": "field", "inboundTag": []string{"__nadkop:dns-in"}, "outboundTag": "__nadkop:dns"},
 		map[string]any{"type": "field", "inboundTag": []string{"__nadkop:dns-upstream"}, "outboundTag": "direct"},
 	}, routing["rules"].([]any)...)
 	pools := []any{map[string]any{"ipPool": "198.18.0.0/15", "poolSize": 65535}}
+	fakeIPs := []string{"198.18.0.0/15"}
 	strategy := "UseIPv4"
 	if t.IPv6 {
 		pools = append(pools, map[string]any{"ipPool": "fc00::/18", "poolSize": 65535})
+		fakeIPs = append(fakeIPs, "fc00::/18")
 		strategy = "UseIP"
 	}
+	if killSwitch && c.Default != "block" {
+		rules = append(rules, map[string]any{"type": "field", "ip": fakeIPs, "outboundTag": "block"})
+	}
+	routing["rules"] = rules
 	config["fakedns"] = pools
 	config["dns"] = map[string]any{"tag": "__nadkop:dns-upstream", "queryStrategy": strategy, "servers": []any{
 		map[string]any{"address": t.DNSUpstream, "domains": []string{"domain:lan", "domain:local", "domain:home.arpa"}, "skipFallback": true, "finalQuery": true},
@@ -166,6 +182,9 @@ func networkNFT(c Config, zapret bool) (string, string) {
 		}
 		fmt.Fprintf(&rules, "  meta l4proto { tcp, udp } tproxy to :%d meta mark set meta mark | 0x10000 accept\n }\n", t.Port)
 		fmt.Fprintf(&rules, " chain input_guard {\n  type filter hook input priority -10; policy accept;\n  iifname != \"lo\" meta l4proto { tcp, udp } th dport { %d, %d } meta mark & 0x10000 == 0 drop\n }\n", t.Port, t.DNSPort)
+		if t.KillSwitchEnabled() {
+			fmt.Fprintf(&rules, " chain forward_guard {\n  type filter hook forward priority -10; policy accept;\n  meta mark & 0x10000 == 0x10000 drop\n  iifname %s ip daddr 198.18.0.0/15 drop\n  iifname %s ip6 daddr fc00::/18 drop\n }\n", interfaces, interfaces)
+		}
 		// A base-chain accept would still meet fw4's later input reject. This
 		// narrow exception is inserted into fw4 and restored by its include.
 		input = fmt.Sprintf("iifname %s meta mark & 0x10000 == 0x10000 accept comment \"nadkop-tproxy\"\n", interfaces)

@@ -108,6 +108,8 @@ try {
  await page.getByLabel('Internet uplink device',{exact:true}).selectOption('eth0');
  await page.getByLabel('Zapret strategy',{exact:true}).fill('--filter-tcp=443\n--dpi-desync=fake');
  await page.getByLabel('IPv6 traffic',{exact:true}).selectOption('off');
+ assert.equal(await page.getByLabel('VPN leak protection (kill switch)',{exact:true}).inputValue(),'on');
+ await page.getByLabel('VPN leak protection (kill switch)',{exact:true}).selectOption('off');
  await page.getByText('Advanced',{exact:true}).click();
  await page.getByLabel('Internal Xray port',{exact:true}).fill('12346');
  await page.getByLabel('Internal DNS port',{exact:true}).fill('1054');
@@ -130,6 +132,7 @@ try {
  assert.equal(await page.evaluate(()=>window.saved.config.wanInterface),'eth0');
  assert.deepEqual(await page.evaluate(()=>window.saved.config.zapretArgs),['--filter-tcp=443','--dpi-desync=fake']);
  assert.equal(await page.evaluate(()=>window.saved.config.transparent.ipv6),false);
+ assert.equal(await page.evaluate(()=>window.saved.config.transparent.killSwitch),false);
  assert.equal(await page.evaluate(()=>window.saved.config.transparent.port),12346);
  assert.equal(await page.evaluate(()=>window.saved.config.transparent.dnsPort),1054);
  assert.equal(await page.evaluate(()=>window.saved.config.transparent.dnsUpstream),'9.9.9.9');

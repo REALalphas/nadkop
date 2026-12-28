@@ -169,6 +169,28 @@ func TestProductTransparentDNSAndFirewallContract(t *testing.T) {
 			if !strings.Contains(nft, `iifname != { "br-lan", "guest" } return`) || !strings.Contains(nft, "input_guard") || strings.Contains(nft, "hook output") {
 				t.Fatal("LAN isolation violated", nft)
 			}
+			for _, want := range []string{
+				"chain forward_guard {",
+				"type filter hook forward priority -10; policy accept;",
+				"meta mark & 0x10000 == 0x10000 drop",
+				`iifname { "br-lan", "guest" } ip daddr 198.18.0.0/15 drop`,
+				`iifname { "br-lan", "guest" } ip6 daddr fc00::/18 drop`,
+			} {
+				if !strings.Contains(nft, want) {
+					t.Fatalf("missing kill-switch rule %q in:\n%s", want, nft)
+				}
+			}
+			foundDNSBlock := false
+			for _, raw := range x["outbounds"].([]any) {
+				ob := raw.(map[string]any)
+				if ob["tag"] == "__nadkop:dns" {
+					types := ob["settings"].(map[string]any)["blockTypes"].([]any)
+					foundDNSBlock = len(types) == 2 && types[0] == float64(64) && types[1] == float64(65)
+				}
+			}
+			if !foundDNSBlock {
+				t.Fatalf("DNS outbound does not block SVCB/HTTPS records: %s", a.Xray)
+			}
 			if strings.Contains(nft, "meta nfproto ipv6 meta l4proto { tcp, udp } drop") == v6 {
 				t.Fatal("IPv6 bypass policy")
 			}
@@ -190,6 +212,81 @@ func TestProductTransparentDNSAndFirewallContract(t *testing.T) {
 			}
 		})
 	}
+	for _, v6 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("direct-default-fakedns-block-%v", v6), func(t *testing.T) {
+			c := productConfig(t, map[string]any{"transparent": map[string]any{"enabled": true, "interfaces": []string{"br-lan"}, "ipv6": v6}, "default": "direct"})
+			a, err := Compile(c, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var x struct {
+				Routing struct {
+					DomainStrategy string `json:"domainStrategy"`
+					Rules          []struct {
+						IP          []string `json:"ip"`
+						OutboundTag string   `json:"outboundTag"`
+					} `json:"rules"`
+				} `json:"routing"`
+			}
+			if err = json.Unmarshal(a.Xray, &x); err != nil {
+				t.Fatal(err)
+			}
+			if x.Routing.DomainStrategy != "AsIs" {
+				t.Fatalf("FakeDNS guard should not force IPOnDemand: %s", x.Routing.DomainStrategy)
+			}
+			last := x.Routing.Rules[len(x.Routing.Rules)-1]
+			wantIPs := "198.18.0.0/15"
+			if v6 {
+				wantIPs = "198.18.0.0/15,fc00::/18"
+			}
+			if last.OutboundTag != "block" || strings.Join(last.IP, ",") != wantIPs {
+				t.Fatalf("missing trailing FakeDNS block rule: %+v", last)
+			}
+		})
+	}
+	t.Run("kill-switch-disabled", func(t *testing.T) {
+		c := productConfig(t, map[string]any{"transparent": map[string]any{"enabled": true, "interfaces": []string{"br-lan"}, "ipv6": true, "killSwitch": false}, "default": "direct"})
+		if c.Transparent.KillSwitchEnabled() {
+			t.Fatal("killSwitch=false should disable KillSwitchEnabled")
+		}
+		roundTrip, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(roundTrip, []byte(`"killSwitch":false`)) {
+			t.Fatalf("explicit killSwitch=false lost on marshal: %s", roundTrip)
+		}
+		a, err := Compile(c, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(a.NFT), "forward_guard") {
+			t.Fatalf("forward_guard emitted when killSwitch=false:\n%s", a.NFT)
+		}
+		var x struct {
+			Outbounds []map[string]any `json:"outbounds"`
+			Routing   struct {
+				Rules []struct {
+					IP          []string `json:"ip"`
+					OutboundTag string   `json:"outboundTag"`
+				} `json:"rules"`
+			} `json:"routing"`
+		}
+		if err := json.Unmarshal(a.Xray, &x); err != nil {
+			t.Fatal(err)
+		}
+		for _, ob := range x.Outbounds {
+			if ob["tag"] == "__nadkop:dns" {
+				if _, exists := ob["settings"].(map[string]any)["blockTypes"]; exists {
+					t.Fatalf("blockTypes emitted when killSwitch=false: %s", a.Xray)
+				}
+			}
+		}
+		last := x.Routing.Rules[len(x.Routing.Rules)-1]
+		if last.OutboundTag == "block" {
+			t.Fatalf("trailing FakeDNS block rule emitted when killSwitch=false: %+v", last)
+		}
+	})
 }
 
 func TestProductPortFilterFollowsStrategy(t *testing.T) {
