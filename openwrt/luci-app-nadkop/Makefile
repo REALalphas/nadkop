@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
-PKG_VERSION:=0.3.0
-PKG_RELEASE:=13
+PKG_VERSION:=0.4.0
+PKG_RELEASE:=1
 LUCI_TITLE:=LuCI support for Nadkop
 LUCI_DEPENDS:=+luci-base +nadkop
 LUCI_PKGARCH:=all
