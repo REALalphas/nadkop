@@ -80,7 +80,7 @@ func ReadActionStatus(path string) (ActionStatus, error) {
 		if s.FinishedAt < s.StartedAt || s.Completed != s.Total || s.OK != (s.State == "ok") || s.State == "ok" && s.Failed != 0 || s.State == "error" && s.Failed == 0 {
 			return s, errors.New("invalid completed status")
 		}
-		if s.State == "ok" && s.Error != "" || s.Error != "" && s.Error != "Automatic refresh failed; inspect service status" {
+		if s.State == "ok" && s.Error != "" || s.Error != "" && s.Error != "Automatic refresh failed; inspect service status" && s.Error != "Automatic geodatabase update failed; inspect service status" {
 			return s, errors.New("invalid action summary")
 		}
 	default:

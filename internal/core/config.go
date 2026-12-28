@@ -157,6 +157,9 @@ func ReadConfig(r io.Reader) (Config, error) {
 			return c, fmt.Errorf("source %s: %w", s.Name, err)
 		}
 	}
+	if c.Geodata.IntervalHours < 0 || c.Geodata.IntervalHours > 168 {
+		return c, fmt.Errorf("geodata.intervalHours must be between 0 and 168")
+	}
 	for _, address := range []string{c.Geodata.GeositeURL, c.Geodata.GeoIPURL} {
 		if address == "" {
 			continue

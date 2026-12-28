@@ -12,6 +12,7 @@ iconShapes['arrow-down'] = [['path',{d:'M12 5v14'}],['path',{d:'m19 12-7 7-7-7'}
 iconShapes['circle-check'] = [['circle',{cx:12,cy:12,r:10}],['path',{d:'m9 12 2 2 4-4'}]];
 iconShapes['circle-x'] = [['circle',{cx:12,cy:12,r:10}],['path',{d:'m15 9-6 6m0-6 6 6'}]];
 iconShapes['loader-circle'] = [['path',{d:'M12 2a10 10 0 1 0 10 10'}]];
+iconShapes['eye'] = [['path',{d:'M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0'}],['circle',{cx:12,cy:12,r:3}]];
 iconShapes.pencil = [['path', {d:'M17 3a2.83 2.83 0 0 1 4 4L7 21l-5 1 1-5Z'}], ['path', {d:'m15 5 4 4'}]];
 
 function icon(name, className) {

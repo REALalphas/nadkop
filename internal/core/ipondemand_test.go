@@ -18,64 +18,119 @@ func TestIPOnDemandProxyRuleOrderRisk(t *testing.T) {
 	nodes[0].serverID = "srv_00000000000000000000000000000001"
 	nodes[1].serverID = "srv_00000000000000000000000000000002"
 
+	type xrayRule struct {
+		InboundTag  []string `json:"inboundTag"`
+		Domain      []string `json:"domain"`
+		IP          []string `json:"ip"`
+		OutboundTag string   `json:"outboundTag"`
+		BalancerTag string   `json:"balancerTag"`
+	}
+	ruleSig := func(r xrayRule) string {
+		target := r.OutboundTag
+		if r.BalancerTag != "" {
+			target = r.BalancerTag
+		}
+		if len(r.IP) > 0 {
+			return "ip:" + target
+		}
+		return "domain:" + target
+	}
+
 	cases := []struct {
 		name      string
 		rules     []any
-		wantRisk  *IPOnDemandRisk
-		wantTerms []string
+		wantSeq   []string
+		wantStrat string
 	}{
 		{
-			name: "proxy-domain-before-direct-geoip-is-safe",
+			name: "proxy-domain-before-direct-geoip-keeps-order",
 			rules: []any{
 				map[string]any{"domains": []string{"googleapis.com"}, "action": "proxy", "node": "provider/exit-a"},
 				map[string]any{"sets": []string{"geoip:service"}, "action": "direct"},
 			},
-			wantRisk: nil,
+			wantSeq:   []string{"domain:provider/exit-a", "ip:direct"},
+			wantStrat: "IPOnDemand",
 		},
 		{
-			name: "single-mixed-proxy-rule-is-safe",
+			name: "single-mixed-proxy-rule-keeps-domain-before-ip",
 			rules: []any{
 				map[string]any{"sets": []string{"mixed:service"}, "action": "proxy", "node": "provider/exit-a"},
 			},
-			wantRisk: nil,
+			wantSeq:   []string{"domain:provider/exit-a", "ip:provider/exit-a"},
+			wantStrat: "IPOnDemand",
 		},
 		{
-			name: "direct-geoip-before-proxy-domain-warns",
+			name: "direct-geoip-before-proxy-domain-reorders-proxy-first",
 			rules: []any{
 				map[string]any{"sets": []string{"geoip:service"}, "action": "direct"},
 				map[string]any{"domains": []string{"googleapis.com"}, "action": "proxy", "node": "provider/exit-a"},
 			},
-			wantRisk:  &IPOnDemandRisk{IPRule: 1, IPAction: "direct", ProxyRule: 2},
-			wantTerms: []string{"Rule 1 (direct", "proxy domain rule 2", "IPOnDemand", "direct dnsUpstream (127.0.0.1)", "routing them direct"},
+			wantSeq:   []string{"domain:provider/exit-a", "ip:direct"},
+			wantStrat: "IPOnDemand",
 		},
 		{
-			name: "zapret-ip-before-proxy-group-domain-warns",
+			name: "zapret-ip-before-proxy-group-domain-reorders-balancer-first",
 			rules: []any{
 				map[string]any{"ips": []string{"203.0.113.0/24"}, "action": "zapret"},
 				map[string]any{"domains": []string{"googleapis.com"}, "action": "proxy", "nodeRefs": []string{nodes[0].serverID, nodes[1].serverID}},
 			},
-			wantRisk:  &IPOnDemandRisk{IPRule: 1, IPAction: "zapret", ProxyRule: 2},
-			wantTerms: []string{"Rule 1 (zapret", "proxy domain rule 2", "routing them zapret"},
+			wantSeq:   []string{"domain:__nadkop:rule-1", "ip:__nadkop:zapret"},
+			wantStrat: "IPOnDemand",
 		},
 		{
-			name: "mixed-proxy-before-proxy-domain-warns-dns-leak",
+			name: "mixed-zapret-before-proxy-domain-preserves-domain-order-above-ip",
 			rules: []any{
-				map[string]any{"sets": []string{"mixed:service"}, "action": "proxy", "node": "provider/exit-a"},
+				map[string]any{"sets": []string{"mixed:service"}, "action": "zapret"},
 				map[string]any{"domains": []string{"googleapis.com"}, "action": "proxy", "node": "provider/exit-a"},
 			},
-			wantRisk:  &IPOnDemandRisk{IPRule: 1, IPAction: "proxy", ProxyRule: 2},
-			wantTerms: []string{"Rule 1 (proxy", "proxy domain rule 2", "leaking hostnames"},
+			wantSeq:   []string{"domain:__nadkop:zapret", "domain:provider/exit-a", "ip:__nadkop:zapret"},
+			wantStrat: "IPOnDemand",
 		},
 		{
-			name: "direct-ip-hazard-prioritized-over-earlier-block-ip",
+			name: "mixed-proxy-before-proxy-domain-splits-domain-before-ip",
+			rules: []any{
+				map[string]any{"sets": []string{"mixed:service"}, "action": "proxy", "node": "provider/exit-a"},
+				map[string]any{"domains": []string{"googleapis.com"}, "action": "proxy", "node": "provider/exit-b"},
+			},
+			wantSeq:   []string{"domain:provider/exit-a", "domain:provider/exit-b", "ip:provider/exit-a"},
+			wantStrat: "IPOnDemand",
+		},
+		{
+			name: "direct-domain-exception-between-zapret-ip-and-proxy-domain-stays-above-proxy",
+			rules: []any{
+				map[string]any{"domains": []string{"dns.google"}, "action": "block"},
+				map[string]any{"ips": []string{"203.0.113.0/24"}, "action": "zapret"},
+				map[string]any{"domains": []string{"except.googleapis.com"}, "action": "direct"},
+				map[string]any{"domains": []string{"googleapis.com"}, "action": "proxy", "node": "provider/exit-a"},
+				map[string]any{"ips": []string{"192.0.2.0/24"}, "action": "block"},
+				map[string]any{"domains": []string{"tail.example"}, "action": "direct"},
+			},
+			wantSeq: []string{
+				"domain:block",
+				"domain:direct",
+				"domain:provider/exit-a",
+				"ip:__nadkop:zapret",
+				"ip:block",
+				"domain:direct",
+			},
+			wantStrat: "IPOnDemand",
+		},
+		{
+			name: "multiple-ip-and-proxy-domain-rules-preserve-relative-orders",
 			rules: []any{
 				map[string]any{"ips": []string{"192.0.2.0/24"}, "action": "block"},
 				map[string]any{"domains": []string{"first.example"}, "action": "proxy", "node": "provider/exit-a"},
 				map[string]any{"ips": []string{"203.0.113.0/24"}, "action": "direct"},
-				map[string]any{"domains": []string{"second.example"}, "action": "proxy", "node": "provider/exit-a"},
+				map[string]any{"domains": []string{"second.example"}, "ips": []string{"198.51.100.0/24"}, "action": "proxy", "node": "provider/exit-b"},
 			},
-			wantRisk:  &IPOnDemandRisk{IPRule: 3, IPAction: "direct", ProxyRule: 4},
-			wantTerms: []string{"Rule 3 (direct", "proxy domain rule 4", "routing them direct"},
+			wantSeq: []string{
+				"domain:provider/exit-a",
+				"domain:provider/exit-b",
+				"ip:block",
+				"ip:direct",
+				"ip:provider/exit-b",
+			},
+			wantStrat: "IPOnDemand",
 		},
 		{
 			name: "inactive-ip-condition-before-proxy-domain-is-safe",
@@ -88,23 +143,26 @@ func TestIPOnDemandProxyRuleOrderRisk(t *testing.T) {
 				},
 				map[string]any{"domains": []string{"googleapis.com"}, "action": "proxy", "node": "provider/exit-a"},
 			},
-			wantRisk: nil,
+			wantSeq:   []string{"domain:direct", "domain:provider/exit-a"},
+			wantStrat: "AsIs",
 		},
 		{
-			name: "direct-ip-before-block-domain-does-not-warn",
+			name: "direct-ip-before-block-domain-keeps-original-order",
 			rules: []any{
 				map[string]any{"ips": []string{"203.0.113.0/24"}, "action": "direct"},
 				map[string]any{"domains": []string{"blocked.example"}, "action": "block"},
 			},
-			wantRisk: nil,
+			wantSeq:   []string{"ip:direct", "domain:block"},
+			wantStrat: "IPOnDemand",
 		},
 		{
-			name: "direct-ip-before-proxy-ip-only-does-not-warn",
+			name: "direct-ip-before-proxy-ip-only-keeps-original-order",
 			rules: []any{
 				map[string]any{"ips": []string{"203.0.113.0/24"}, "action": "direct"},
 				map[string]any{"ips": []string{"198.51.100.0/24"}, "action": "proxy", "node": "provider/exit-a"},
 			},
-			wantRisk: nil,
+			wantSeq:   []string{"ip:direct", "ip:provider/exit-a"},
+			wantStrat: "IPOnDemand",
 		},
 	}
 
@@ -124,19 +182,47 @@ func TestIPOnDemandProxyRuleOrderRisk(t *testing.T) {
 			if err := json.Unmarshal(a.Runtime, &plan); err != nil {
 				t.Fatal(err)
 			}
-			if tc.wantRisk == nil {
-				if plan.IPOnDemandRisk != nil {
-					t.Fatalf("unexpected risk: %+v", plan.IPOnDemandRisk)
+			if plan.IPOnDemandRisk != nil {
+				t.Fatalf("unexpected risk: %+v", plan.IPOnDemandRisk)
+			}
+			var xray struct {
+				Routing struct {
+					DomainStrategy string     `json:"domainStrategy"`
+					Rules          []xrayRule `json:"rules"`
+				} `json:"routing"`
+			}
+			if err := json.Unmarshal(a.Xray, &xray); err != nil {
+				t.Fatal(err)
+			}
+			if xray.Routing.DomainStrategy != tc.wantStrat {
+				t.Fatalf("domainStrategy = %q, want %q", xray.Routing.DomainStrategy, tc.wantStrat)
+			}
+			var gotSeq []string
+			for _, r := range xray.Routing.Rules {
+				if len(r.InboundTag) > 0 {
+					continue
 				}
-				return
+				if len(r.IP) == 1 && r.IP[0] == "198.18.0.0/15" && r.OutboundTag == "block" {
+					continue
+				}
+				gotSeq = append(gotSeq, ruleSig(r))
 			}
-			if plan.IPOnDemandRisk == nil || *plan.IPOnDemandRisk != *tc.wantRisk {
-				t.Fatalf("got risk %+v, want %+v", plan.IPOnDemandRisk, tc.wantRisk)
+			if strings.Join(gotSeq, ",") != strings.Join(tc.wantSeq, ",") {
+				t.Fatalf("got rule order %v, want %v", gotSeq, tc.wantSeq)
 			}
-			warning := plan.IPOnDemandRisk.Warning(plan.Transparent)
-			for _, term := range tc.wantTerms {
-				if !strings.Contains(warning, term) {
-					t.Fatalf("warning %q missing %q", warning, term)
+			// Invariant: no IP rule precedes any proxy domain rule.
+			seenIP := false
+			for _, r := range xray.Routing.Rules {
+				if len(r.InboundTag) > 0 {
+					continue
+				}
+				if len(r.IP) > 0 {
+					seenIP = true
+					continue
+				}
+				isProxy := r.OutboundTag != "direct" && r.OutboundTag != "block" && r.OutboundTag != "__nadkop:zapret"
+				if seenIP && isProxy && len(r.Domain) > 0 {
+					t.Fatalf("IP rule preceded proxy domain rule %+v in %v", r, gotSeq)
 				}
 			}
 		})

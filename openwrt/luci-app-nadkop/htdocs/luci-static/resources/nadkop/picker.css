@@ -111,14 +111,38 @@
 .nk-app .nk-source-rename{width:1.9em;min-width:0;height:1.9em;padding:0;margin-inline-start:.5em}
 
 .nk-app .nk-set-choices{display:flex;align-items:center;flex-wrap:wrap;gap:.4em;min-width:0}
+.nk-app .nk-set-chip{display:inline-flex;align-items:stretch;min-width:0;max-width:100%}
+.nk-app .nk-set-chip .nk-set-chip-open{border-start-end-radius:0;border-end-end-radius:0;margin:0;padding-inline:.6em;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.nk-app .nk-set-chip .nk-set-chip-remove{border-start-start-radius:0;border-end-start-radius:0;border-inline-start:0;margin:0;padding-inline:.45em}
+.nk-geo-modal{width:min(960px,94vw);max-width:960px}
 .nk-geo-picker{min-width:0}
-.nk-geo-filters{display:flex;gap:.5em;flex-wrap:wrap;margin-bottom:.5em}
-.nk-geo-filters input{flex:1;min-width:0;max-width:100%;box-sizing:border-box}
-.nk-geo-results{display:grid;gap:.3em;max-height:55vh;overflow:auto;margin-top:.5em}
-.nk-geo-result{display:flex;align-items:center;justify-content:space-between;gap:1em;width:100%;text-align:start;white-space:normal;overflow-wrap:anywhere}
+.nk-geo-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:1em;align-items:start}
+.nk-geo-list-pane,.nk-geo-preview-pane{min-width:0}
+.nk-geo-filters{display:flex;gap:.45em;flex-wrap:wrap;margin-bottom:.5em}
+.nk-geo-filters input{flex:1;min-width:10em;max-width:100%;box-sizing:border-box}
+.nk-geo-results{display:grid;gap:.3em;max-height:52vh;overflow:auto;margin-top:.5em;padding-inline-end:.2em}
+.nk-geo-row{display:flex;align-items:stretch;gap:.25em;min-width:0}
+.nk-geo-row.is-previewing>.nk-geo-result,.nk-geo-row.is-previewing>.nk-geo-inspect{outline:1px solid var(--primary-color-high,var(--primary-color,#3b82f6));outline-offset:-1px}
+.nk-geo-result{flex:1;display:flex;align-items:center;justify-content:space-between;gap:.75em;min-width:0;text-align:start;white-space:normal;overflow-wrap:anywhere;margin:0}
 .nk-geo-result>small{flex:none}
 .nk-geo-result>span{min-width:0}
+.nk-geo-inspect{flex:none;display:inline-flex;align-items:center;justify-content:center;padding-inline:.55em;margin:0}
+.nk-geo-preview-pane{border:1px solid var(--border-color-medium,rgba(127,127,127,.28));border-radius:6px;padding:.75em;display:grid;gap:.5em;min-height:14em}
+.nk-geo-preview-head{display:flex;align-items:center;justify-content:space-between;gap:.75em;flex-wrap:wrap}
+.nk-geo-preview-title{display:flex;align-items:center;gap:.5em;flex-wrap:wrap;min-width:0;overflow-wrap:anywhere}
+.nk-geo-badge,.nk-geo-chip,.nk-geo-type{font-size:.82em;padding:.12em .45em;border-radius:4px;border:1px solid var(--border-color-medium,rgba(127,127,127,.28));white-space:nowrap}
+.nk-geo-badge.is-ok{color:var(--success-color-high,var(--success-color,var(--green-color,#2eaf67)))}
+.nk-geo-badge.is-warn,.nk-geo-chip.is-warn,.nk-geo-type.is-warn{color:var(--warn-color-high,var(--warn-color,#b7791f))}
+.nk-geo-badge.is-error{color:var(--error-color-high,var(--error-color,#e05252))}
+.nk-geo-breakdown{display:flex;flex-wrap:wrap;gap:.35em}
+.nk-geo-preview-search input{width:100%;box-sizing:border-box}
+.nk-geo-entries{list-style:none;margin:0;padding:0;max-height:38vh;overflow:auto;display:grid;gap:.2em}
+.nk-geo-entry{display:flex;align-items:center;justify-content:space-between;gap:.6em;padding:.22em .4em;border-radius:4px;background:var(--background-color-low,rgba(127,127,127,.07));min-width:0}
+.nk-geo-entry>code{font-family:monospace;font-size:.9em;overflow-wrap:anywhere;min-width:0;background:none;padding:0}
+.nk-geo-empty{margin:.5em 0;opacity:.75}
+@media(max-width:780px){.nk-geo-layout{grid-template-columns:minmax(0,1fr)}.nk-geo-results{max-height:32vh}.nk-geo-entries{max-height:28vh}}
 .nk-app .nk-geo-settings input[type=url]{display:block;width:100%;min-width:0;max-width:100%;box-sizing:border-box}
+.nk-app .nk-geo-preset-note,.nk-app .nk-geo-last-update{margin:.25em 0 .6em;max-width:48em;font-size:.92em;opacity:.85}
 
 .nk-app .nk-rule-server-list>.nk-server-list-toggle{flex:none;box-sizing:border-box;width:1.9em;min-width:0;max-width:1.9em;height:1.9em;min-height:0;padding:0;margin:1em 0 0}
 .nk-app .nk-rule-servers[data-collapsed=true] .nk-move-server{display:none}

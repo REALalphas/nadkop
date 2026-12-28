@@ -11,14 +11,18 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const GeoDataPath = "/etc/nadkop/geodata"
+const DefaultGeoUpdateIntervalHours = 24
 const maxGeoFile = 64 << 20
 
 type GeoSettings struct {
-	GeositeURL string `json:"geositeURL,omitempty"`
-	GeoIPURL   string `json:"geoipURL,omitempty"`
+	GeositeURL    string `json:"geositeURL,omitempty"`
+	GeoIPURL      string `json:"geoipURL,omitempty"`
+	AutoUpdate    bool   `json:"autoUpdate,omitempty"`
+	IntervalHours int    `json:"intervalHours,omitempty"`
 }
 
 func GeoURLs(c Config) GeoSettings {
@@ -30,6 +34,13 @@ func GeoURLs(c Config) GeoSettings {
 		settings.GeoIPURL = "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat"
 	}
 	return settings
+}
+
+func GeoUpdateInterval(c Config) time.Duration {
+	if c.Geodata.IntervalHours > 0 {
+		return time.Duration(c.Geodata.IntervalHours) * time.Hour
+	}
+	return DefaultGeoUpdateIntervalHours * time.Hour
 }
 
 type geoField struct {
@@ -101,6 +112,26 @@ type GeoItem struct {
 	Count       int    `json:"count"`
 	Zapret      bool   `json:"zapret"`
 	Unsupported string `json:"unsupported,omitempty"`
+}
+
+type GeoEntryPreview struct {
+	Value string `json:"value"`
+	Type  string `json:"type"`
+}
+
+type GeoPreview struct {
+	ID          string            `json:"id"`
+	Name        string            `json:"name"`
+	Kind        string            `json:"kind"`
+	Total       int               `json:"total"`
+	Filtered    int               `json:"filtered"`
+	Offset      int               `json:"offset"`
+	Limit       int               `json:"limit"`
+	HasMore     bool              `json:"hasMore"`
+	Zapret      bool              `json:"zapret"`
+	Unsupported string            `json:"unsupported,omitempty"`
+	Breakdown   map[string]int    `json:"breakdown"`
+	Entries     []GeoEntryPreview `json:"entries"`
 }
 
 func geoCode(s string) bool {
@@ -314,6 +345,92 @@ func (db *GeoDatabase) Catalogue() []GeoItem {
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
 	return items
+}
+
+func (db *GeoDatabase) Preview(selector, query string, offset, limit int) (GeoPreview, error) {
+	selector = strings.ToLower(strings.TrimSpace(selector))
+	if !validGeoSelector(selector) {
+		return GeoPreview{}, errors.New("Invalid set")
+	}
+	parts := strings.SplitN(selector, ":", 2)
+	kind, name := parts[0], parts[1]
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		limit = 100
+	} else if limit > 500 {
+		limit = 500
+	}
+	result := GeoPreview{
+		ID:        selector,
+		Name:      name,
+		Kind:      kind,
+		Offset:    offset,
+		Limit:     limit,
+		Zapret:    true,
+		Breakdown: map[string]int{},
+		Entries:   []GeoEntryPreview{},
+	}
+	if kind == "geoip" || kind == "mixed" {
+		if ipEntry, ok := db.ip[name]; ok && ipEntry.inverse {
+			result.Total = ipEntry.count
+			result.Zapret = false
+			result.Unsupported = "Inverse GeoIP is not supported. Select another set."
+			return result, nil
+		}
+	}
+	domains, ips, err := db.Expand(selector)
+	if err != nil {
+		return GeoPreview{}, err
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	all := make([]GeoEntryPreview, 0, len(domains)+len(ips))
+	for _, raw := range domains {
+		typ, val := "plain", raw
+		switch {
+		case strings.HasPrefix(raw, "domain:"):
+			typ, val = "domain", strings.TrimPrefix(raw, "domain:")
+		case strings.HasPrefix(raw, "full:"):
+			typ, val = "full", strings.TrimPrefix(raw, "full:")
+		case strings.HasPrefix(raw, "regexp:"):
+			typ, val = "regexp", strings.TrimPrefix(raw, "regexp:")
+		}
+		if typ == "plain" || typ == "regexp" {
+			result.Zapret = false
+		}
+		result.Breakdown[typ]++
+		all = append(all, GeoEntryPreview{Value: val, Type: typ})
+	}
+	for _, cidr := range ips {
+		typ := "ipv4"
+		if strings.Contains(cidr, ":") {
+			typ = "ipv6"
+		}
+		result.Breakdown[typ]++
+		all = append(all, GeoEntryPreview{Value: cidr, Type: typ})
+	}
+	result.Total = len(all)
+	matched := make([]GeoEntryPreview, 0, len(all))
+	if q == "" {
+		matched = all
+	} else {
+		for _, item := range all {
+			if strings.Contains(strings.ToLower(item.Value), q) || strings.Contains(item.Type, q) {
+				matched = append(matched, item)
+			}
+		}
+	}
+	result.Filtered = len(matched)
+	if offset < len(matched) {
+		end := offset + limit
+		if end > len(matched) {
+			end = len(matched)
+		}
+		result.Entries = matched[offset:end]
+		result.HasMore = end < len(matched)
+	}
+	return result, nil
 }
 func (db *GeoDatabase) Expand(selector string) (domains, ips []string, err error) {
 	parts := strings.SplitN(selector, ":", 2)

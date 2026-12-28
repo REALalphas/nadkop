@@ -153,39 +153,52 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 	hosts := []string{}
 	zapretIPs := []string{}
 	hasIPRules := false
-	addMatch := func(domains, ips []string, key, target string) {
+	addMatchTo := func(dst *[]any, domains, ips []string, key, target string) {
 		if len(domains) > 0 {
-			rules = append(rules, map[string]any{"type": "field", "domain": domains, key: target})
+			*dst = append(*dst, map[string]any{"type": "field", "domain": domains, key: target})
 		}
 		if len(ips) > 0 {
 			hasIPRules = true
-			rules = append(rules, map[string]any{"type": "field", "ip": ips, key: target})
+			*dst = append(*dst, map[string]any{"type": "field", "ip": ips, key: target})
 		}
 	}
 
 	expand := compileExpander(db, c.Rules)
-	var firstDirectOrZapretIPRule, firstAnyIPRule int
-	var firstDirectOrZapretIPAction, firstAnyIPAction string
-	var ipOnDemandRisk *IPOnDemandRisk
+	expanded := make([]struct{ domains, ips []string }, len(c.Rules))
+	firstIPRule := -1
+	lastProxyDomainAfterIP := -1
 	for ruleIndex, r := range c.Rules {
 		domains, ips, err := ruleMatchesWith(r, expand)
 		if err != nil {
 			return Artifacts{}, err
 		}
-		ruleNum := ruleIndex + 1
-		if r.Action == "proxy" && len(domains) > 0 {
-			if firstDirectOrZapretIPRule > 0 && (ipOnDemandRisk == nil || (ipOnDemandRisk.IPAction != "direct" && ipOnDemandRisk.IPAction != "zapret")) {
-				ipOnDemandRisk = &IPOnDemandRisk{IPRule: firstDirectOrZapretIPRule, IPAction: firstDirectOrZapretIPAction, ProxyRule: ruleNum}
-			} else if firstAnyIPRule > 0 && ipOnDemandRisk == nil {
-				ipOnDemandRisk = &IPOnDemandRisk{IPRule: firstAnyIPRule, IPAction: firstAnyIPAction, ProxyRule: ruleNum}
-			}
+		expanded[ruleIndex].domains = domains
+		expanded[ruleIndex].ips = ips
+		if firstIPRule == -1 && len(ips) > 0 {
+			firstIPRule = ruleIndex
 		}
-		if len(ips) > 0 {
-			if firstAnyIPRule == 0 {
-				firstAnyIPRule, firstAnyIPAction = ruleNum, r.Action
+		if firstIPRule >= 0 && r.Action == "proxy" && len(domains) > 0 {
+			lastProxyDomainAfterIP = ruleIndex
+		}
+	}
+
+	// Keep relative order among domain matches and among IP matches while
+	// ensuring no IP/geoip/mixed rule precedes any proxy domain rule under
+	// Xray's IPOnDemand strategy.
+	var hoistedDomains, deferredIPs []any
+	for ruleIndex, r := range c.Rules {
+		domains, ips := expanded[ruleIndex].domains, expanded[ruleIndex].ips
+		deferIPs := lastProxyDomainAfterIP >= 0 && ruleIndex >= firstIPRule && ruleIndex <= lastProxyDomainAfterIP
+		emit := func(key, target string) {
+			if !deferIPs {
+				addMatchTo(&rules, domains, ips, key, target)
+				return
 			}
-			if (r.Action == "direct" || r.Action == "zapret") && firstDirectOrZapretIPRule == 0 {
-				firstDirectOrZapretIPRule, firstDirectOrZapretIPAction = ruleNum, r.Action
+			addMatchTo(&hoistedDomains, domains, nil, key, target)
+			addMatchTo(&deferredIPs, nil, ips, key, target)
+			if ruleIndex == lastProxyDomainAfterIP {
+				rules = append(rules, hoistedDomains...)
+				rules = append(rules, deferredIPs...)
 			}
 		}
 		tag := r.Action
@@ -202,7 +215,7 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 			}
 			monitor.Groups = append(monitor.Groups, group)
 			balancers = append(balancers, map[string]any{"tag": group.Tag, "selector": []string{"__nadkop:block"}, "strategy": map[string]any{"type": "random"}})
-			addMatch(domains, ips, "balancerTag", group.Tag)
+			emit("balancerTag", group.Tag)
 			continue
 		}
 		if tag == "proxy" {
@@ -234,7 +247,7 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 		if !tags[tag] {
 			return Artifacts{}, fmt.Errorf("unknown node %q", tag)
 		}
-		addMatch(domains, ips, "outboundTag", tag)
+		emit("outboundTag", tag)
 	}
 	routing := map[string]any{"domainStrategy": "AsIs", "rules": rules}
 	if hasIPRules {
@@ -279,7 +292,7 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 	z, _ := json.MarshalIndent(args, "", "  ")
 	zapret := len(hosts)+len(zapretIPs) > 0
 	nft, input := networkNFT(c, zapret)
-	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, IPOnDemandRisk: ipOnDemandRisk, AutoUpdate: c.Updates.Auto, UpdateCheckHours: c.Updates.IntervalHours})
+	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, AutoUpdate: c.Updates.Auto, UpdateCheckHours: c.Updates.IntervalHours, GeoAutoUpdate: c.Geodata.AutoUpdate, GeoUpdateHours: c.Geodata.IntervalHours})
 	if err != nil {
 		return Artifacts{}, err
 	}

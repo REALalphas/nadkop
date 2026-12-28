@@ -19,13 +19,17 @@ limitations. See [installation](install.md) for supported targets and
 
 ## Rules
 
-The first matching rule wins, including early-CIDR plus late-domain
-combinations. Domains, IPs, and sets in one rule are alternatives. Domains are normalized
-to lowercase (stripping an optional `*.`, leading `.`, `domain:`, or trailing `.`) and
-match the domain itself plus all nested subdomains (`sub`, `sub.sub`, etc.) in both Xray
-(`domain:`) and Zapret hostlists; ASCII/punycode supported. IP/CIDR
-is normalized for IPv4/IPv6. Nested and repeated domains are allowed: a broad early
-rule may intentionally shadow a later one. In LuCI, arrows reorder rules.
+The first matching rule wins, except that when any active `proxy` domain rule
+follows an active IP/CIDR, `geoip:*`, or `mixed:*` rule, compilation emits all
+domain matches from the first IP rule through the last such `proxy` domain rule
+ahead of the IP matches in that span (preserving relative order among domain
+matches and among IP matches). Domains, IPs, and sets in one rule are alternatives.
+Domains are normalized to lowercase (stripping an optional `*.`, leading `.`,
+`domain:`, or trailing `.`) and match the domain itself plus all nested subdomains
+(`sub`, `sub.sub`, etc.) in both Xray (`domain:`) and Zapret hostlists;
+ASCII/punycode supported. IP/CIDR is normalized for IPv4/IPv6. Nested and repeated
+domains are allowed: a broad early rule may intentionally shadow a later one. In
+LuCI, arrows reorder rules.
 
 `direct` uses a direct connection, `block` blocks, `proxy` uses
 the selected server or group. `zapret` uses a separate freedom outbound with
@@ -107,18 +111,19 @@ that tests must not present as traffic-decryption support.
 Xray's internal DNS (`__nadkop:dns-upstream`) always uses `direct` to `dnsUpstream`
 so proxy server domain names can bootstrap and `.lan`/`.local`/`.home.arpa` stay
 reachable without assuming a single global VPN outbound. Whenever any active rule
-uses IP/CIDR, `geoip:*`, or `mixed:*`, routing uses `IPOnDemand`: evaluating an
-IP rule ahead of a later `proxy` domain rule resolves that domain via `dnsUpstream`
-(default `127.0.0.1`, router dnsmasq / ISP DNS), leaking the queried hostname and
-routing it `direct`/`zapret` if an earlier `direct`/`zapret` IP rule matches a
-returned edge or anycast IP. Non-IP DNS queries forwarded with `nonIPQuery: "skip"`
-(such as `TXT`, `SRV`, `CNAME`, `MX`, `PTR`) also go directly to `dnsUpstream` so
-standard LAN and service lookups keep working. Place `proxy` domain rules above
-IP/`geoip:*`/`mixed:*` rules so `IPOnDemand` skips upstream DNS for proxied domains,
-and configure `dnsUpstream` (or router dnsmasq) to use a trusted non-ISP/encrypted
-resolver when ISP DNS visibility is a concern. Diagnostics emit a non-fatal warning
-on the `routes` check step and in runtime diagnostics (`runtime-ipondemand`) when an
-active IP rule precedes a `proxy` domain rule.
+uses IP/CIDR, `geoip:*`, or `mixed:*`, routing uses `IPOnDemand`. To prevent
+`IPOnDemand` from resolving later `proxy` domains via `dnsUpstream` (default
+`127.0.0.1`, router dnsmasq / ISP DNS) or routing them `direct`/`zapret` on a
+matching edge or anycast IP, compilation automatically emits domain matches
+from the first IP rule through the last `proxy` domain rule ahead of IP matches
+in that span (while preserving relative order among domain matches and among IP
+matches). Non-IP DNS queries forwarded with `nonIPQuery: "skip"` (such as `TXT`,
+`SRV`, `CNAME`, `MX`, `PTR`) also go directly to `dnsUpstream` so standard LAN
+and service lookups keep working. Configure `dnsUpstream` (or router dnsmasq)
+to use a trusted non-ISP/encrypted resolver when ISP DNS visibility is a concern
+for unmatched domains. Diagnostics still emit the legacy non-fatal
+`runtime-ipondemand` warning for older applied `runtime.json` artifacts until
+the configuration is re-applied.
 
 ## Applying and OpenWrt interaction
 
