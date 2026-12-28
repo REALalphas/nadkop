@@ -81,20 +81,21 @@ func TestGoogleAIExampleConfigAndDoHOrdering(t *testing.T) {
 				t.Fatalf("rule 1 must route __nadkop:dns-upstream -> direct, got %+v", got)
 			}
 
-			// User rules order: DoH/DoT block (domain + IP) -> Google AI proxy -> direct IP.
+			// User rules order: DoH/DoT domain block -> Google AI proxy -> DoH/DoT IP block -> direct IP.
+			// No IP rule may precede the Google AI proxy rule so IPOnDemand never resolves proxied domains via dnsUpstream.
 			dohDomainRule := xray.Routing.Rules[2]
-			dohIPRule := xray.Routing.Rules[3]
-			googleRule := xray.Routing.Rules[4]
+			googleRule := xray.Routing.Rules[3]
+			dohIPRule := xray.Routing.Rules[4]
 			directIPRule := xray.Routing.Rules[5]
 
-			if dohDomainRule.OutboundTag != "block" || !matchesCompiledDomain(dohDomainRule.Domain, "dns.google") {
-				t.Fatalf("rule 2 must block dns.google ahead of Google proxy rule, got %+v", dohDomainRule)
+			if dohDomainRule.OutboundTag != "block" || !matchesCompiledDomain(dohDomainRule.Domain, "dns.google") || len(dohDomainRule.IP) != 0 {
+				t.Fatalf("rule 2 must block dns.google by domain only ahead of Google proxy rule, got %+v", dohDomainRule)
+			}
+			if googleRule.OutboundTag != "local/example" || len(googleRule.IP) != 0 {
+				t.Fatalf("rule 3 must proxy Google AI domains ahead of all IP rules, got %+v", googleRule)
 			}
 			if dohIPRule.OutboundTag != "block" || len(dohIPRule.IP) == 0 {
-				t.Fatalf("rule 3 must block DoH/DoT resolver IPs, got %+v", dohIPRule)
-			}
-			if googleRule.OutboundTag != "local/example" {
-				t.Fatalf("rule 4 must proxy Google AI domains, got %+v", googleRule)
+				t.Fatalf("rule 4 must block DoH/DoT resolver IPs after Google AI proxy rule, got %+v", dohIPRule)
 			}
 			if directIPRule.OutboundTag != "direct" || len(directIPRule.IP) == 0 {
 				t.Fatalf("rule 5 must be the direct IP rule after Google AI proxy rule, got %+v", directIPRule)

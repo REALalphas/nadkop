@@ -79,22 +79,24 @@ rule matches — traffic exits directly before reaching the Google AI rule.
 Place rules in this order (use the up/down arrows in **Services → nadkop →
 Rules**, then **Save and apply**):
 
-1. Optional DoH/DoT resolver `block` rule (so `dns.google` is blocked rather
-   than matched by a broad Google `proxy` rule below).
+1. Optional DoH/DoT resolver **domain** `block` rule (so `dns.google` is
+   blocked rather than matched by a broad Google `proxy` rule below, without
+   putting any IP rule ahead of `proxy` domain rules).
 2. Google AI / Gemini / Antigravity `proxy` rule.
-3. Regional `direct` rules (such as `geoip:ru` or local CIDR bypasses) and
+3. Optional DoH/DoT resolver **IP** `block` rule (placed *below* `proxy` domain
+   rules so `IPOnDemand` does not query upstream DNS for proxied domains).
+4. Regional `direct` rules (such as `geoip:ru` or local CIDR bypasses) and
    `zapret` rules.
-4. Default action (`direct` or `block`).
+5. Default action (`direct` or `block`).
 
-Example rule order when using geodata (`geoip:ru` placed *after* the Google AI
-proxy rule):
+Example rule order when using geodata (all IP and `geoip:ru` rules placed
+*after* the Google AI proxy rule):
 
 ```json
 "rules": [
   {
-    "name": "Block DoH/DoT resolvers",
+    "name": "Block DoH/DoT resolver domains",
     "domains": ["dns.google", "cloudflare-dns.com", "dns.quad9.net"],
-    "ips": ["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9", "149.112.112.112"],
     "action": "block"
   },
   {
@@ -109,6 +111,11 @@ proxy rule):
     ],
     "action": "proxy",
     "node": "local/example"
+  },
+  {
+    "name": "Block DoH/DoT resolver IPs",
+    "ips": ["8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9", "149.112.112.112"],
+    "action": "block"
   },
   {
     "name": "Direct RU",
@@ -156,12 +163,14 @@ fail instead of falling back when DoH/DoT is blocked:
 
 ### Optional: block well-known DoH/DoT resolvers in Nadkop
 
-You can add a `block` rule at the top of your Nadkop rules for well-known
-public DoH/DoT domains (`dns.google`, `cloudflare-dns.com`,
+You can add a domain-only `block` rule above your Google `proxy` rule for
+well-known public DoH/DoT hostnames (`dns.google`, `cloudflare-dns.com`,
 `mozilla.cloudflare-dns.com`, `dns.quad9.net`, `doh.opendns.com`,
-`dns.adguard-dns.com`, `dns.nextdns.io`) and their IPs (`8.8.8.8`, `8.8.4.4`,
+`dns.adguard-dns.com`, `dns.nextdns.io`) and a separate IP-only `block` rule
+**below** your `proxy` domain rules for their IPs (`8.8.8.8`, `8.8.4.4`,
 `1.1.1.1`, `1.0.0.1`, `9.9.9.9`, `149.112.112.112`, and the matching IPv6
-addresses when IPv6 is enabled).
+addresses when IPv6 is enabled). Keeping the IP rule below `proxy` domain rules
+avoids triggering `IPOnDemand` upstream DNS lookups for proxied domains.
 
 This does **not** break normal port-53 DNS:
 
