@@ -119,6 +119,11 @@ func (b backend) canSkipRestart(ctx context.Context, candidateDir string, run co
 		if _, err := run(ctx, "/usr/sbin/nft", "list", "chain", "inet", "nadkop", "prerouting"); err != nil {
 			return false
 		}
+		if plan.Transparent.KillSwitchEnabled() {
+			if _, err := run(ctx, "/usr/sbin/nft", "list", "chain", "inet", "nadkop", "forward_guard"); err != nil {
+				return false
+			}
+		}
 		for _, family := range []string{"-4", "-6"} {
 			if family == "-6" && !plan.Transparent.IPv6 {
 				continue

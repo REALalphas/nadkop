@@ -52,6 +52,7 @@ type mockRuntimeState struct {
 	nfqwsRunning    bool
 	nfqwsGenDir     string
 	hasPrerouting   bool
+	hasForwardGuard bool
 	hasPostrouting  bool
 	hasFW4Exception bool
 	hasV4Policy     bool
@@ -130,6 +131,11 @@ func (m mockRuntimeState) runner() commandRunner {
 				return nil, errors.New("no such chain")
 			}
 			return []byte("chain prerouting {}"), nil
+		case cmd == "nft list chain inet nadkop forward_guard":
+			if !m.hasForwardGuard {
+				return nil, errors.New("no such chain")
+			}
+			return []byte("chain forward_guard {}"), nil
 		case cmd == "nft list chain inet nadkop postrouting":
 			if !m.hasPostrouting {
 				return nil, errors.New("no such chain")
@@ -193,6 +199,7 @@ func TestUpdaterRefreshSkipsNoOpRestartIncludingMultiServerProbeToken(t *testing
 		monitorRunning:  true,
 		nfqwsRunning:    true,
 		hasPrerouting:   true,
+		hasForwardGuard: true,
 		hasPostrouting:  true,
 		hasFW4Exception: true,
 		hasV4Policy:     true,
@@ -319,6 +326,12 @@ func TestUpdaterRefreshRestartsWhenRuntimeUnhealthyOrJournalPending(t *testing.T
 			},
 		},
 		{
+			name: "missing-forward-guard",
+			breakFn: func(_ *testing.T, _ backend, _ string, s *mockRuntimeState) {
+				s.hasForwardGuard = false
+			},
+		},
+		{
 			name: "missing-postrouting",
 			breakFn: func(_ *testing.T, _ backend, _ string, s *mockRuntimeState) {
 				s.hasPostrouting = false
@@ -414,6 +427,7 @@ func TestUpdaterRefreshRestartsWhenRuntimeUnhealthyOrJournalPending(t *testing.T
 				monitorRunning:  true,
 				nfqwsRunning:    true,
 				hasPrerouting:   true,
+				hasForwardGuard: true,
 				hasPostrouting:  true,
 				hasFW4Exception: true,
 				hasV4Policy:     true,
@@ -491,6 +505,7 @@ func TestUpdaterRefreshSkipsNoOpRestartSingleServer(t *testing.T) {
 		genDir:          activeGen,
 		xrayRunning:     true,
 		hasPrerouting:   true,
+		hasForwardGuard: true,
 		hasFW4Exception: true,
 		hasV4Policy:     true,
 	}
