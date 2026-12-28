@@ -39,7 +39,8 @@ and enable transparent routing. Stop Podkop interception before enabling it.
 - [OpenWrt testbed](docs/openwrt-vm.md) — verification on an isolated VM.
 - `docs/product-contract.md` — what the product can and cannot do.
 - `docs/interface.md` — UI and rules; `docs/zapret-tuner.md` — DPI strategy tuner.
-- `examples/config.json` — sample configuration; see [Contributing](CONTRIBUTING.md) for build and test commands.
+- [Google AI, Gemini, and DoH/DoT](docs/google-ai-and-doh.md) — domain coverage, rule ordering above `direct`/GeoIP rules, and FakeDNS bypasses.
+- `examples/config.json` and `examples/google-ai-config.json` — sample configurations; see [Contributing](CONTRIBUTING.md) for build and test commands.
 
 ## License
 
