@@ -22,7 +22,10 @@ func Apply(ctx context.Context) error {
 // procd keeps this command identical across generations. A successful refresh
 // cannot terminate the updater halfway through publishing the next generation.
 func Updater(ctx context.Context) error {
-	last := time.Now()
+	b := backend{configPath, nodesPath, runPath}
+	started := time.Now()
+	last := started
+	lastAutoCheck := time.Unix(b.readSelfUpdateState().LastCheckAt, 0)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -35,19 +38,33 @@ func Updater(ctx context.Context) error {
 				continue
 			}
 			c, err := core.ReadConfig(bytes.NewReader(data))
-			if err != nil || c.UpdateIntervalHours == 0 {
-				continue
-			}
-			if now.Sub(last) < time.Duration(c.UpdateIntervalHours)*time.Hour {
-				continue
-			}
-			last = now
-			refreshCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
-			b := backend{configPath, nodesPath, runPath}
-			err = b.updateOnce(refreshCtx, b.refresh)
-			cancel()
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "nadkop: automatic refresh failed; inspect service status and configuration diagnostics")
+				continue
+			}
+			if c.UpdateIntervalHours > 0 && now.Sub(last) >= time.Duration(c.UpdateIntervalHours)*time.Hour {
+				last = now
+				refreshCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+				err = b.updateOnce(refreshCtx, b.refresh)
+				cancel()
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "nadkop: automatic refresh failed; inspect service status and configuration diagnostics")
+				}
+			}
+			// Give a freshly booted router time to bring up WAN/DNS/NTP before checking for releases.
+			if c.Updates.Auto && now.Sub(started) >= 5*time.Minute && now.Sub(lastAutoCheck) >= core.UpdateInterval(c) {
+				lastAutoCheck = now
+				checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				status, err := b.checkSelfUpdate(checkCtx, fetchUpdateManifest)
+				cancel()
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "nadkop: automatic update check failed:", err)
+				} else if status.Available && !status.Downgrade {
+					startCtx, startCancel := context.WithTimeout(ctx, 15*time.Second)
+					if _, err := b.startSelfUpdateWorker(startCtx); err != nil {
+						fmt.Fprintln(os.Stderr, "nadkop: automatic update launch failed:", err)
+					}
+					startCancel()
+				}
 			}
 		}
 	}

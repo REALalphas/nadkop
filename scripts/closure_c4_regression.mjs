@@ -39,7 +39,7 @@ try {
       new Function('rpc', 'view', source)({ declare(options) { api[options.method] = window.s6rpc.declare(options); return api[options.method]; } }, { extend: value => value });
       window.closureC4API = api; return Object.keys(api);
     }, sources.viewSource);
-    assert.deepEqual(names.sort(), ['get','validate','status','identity','save','geodata','updategeo','probe','import','addsource','nodes','check','service'].sort());
+    assert.deepEqual(names.sort(), ['get','validate','status','identity','save','geodata','updategeo','update','probe','import','addsource','nodes','check','service'].sort());
     for (const name of names) {
       for (const code of [1, 4, 9]) {
         f.s6Fault(name, { kind: 'ubus', code });

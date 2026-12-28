@@ -38,6 +38,8 @@ type RuntimeSettings struct {
 	WANInterface        string              `json:"wanInterface,omitempty"`
 	UpdateIntervalHours int                 `json:"updateIntervalHours"`
 	IPOnDemandRisk      *IPOnDemandRisk     `json:"ipOnDemandRisk,omitempty"`
+	AutoUpdate          bool                `json:"autoUpdate,omitempty"`
+	UpdateCheckHours    int                 `json:"updateCheckHours,omitempty"`
 }
 
 type IPOnDemandRisk struct {

@@ -55,6 +55,7 @@ try {
     window.saved = structuredClone({ config: args[0], nodes: args[1] }); return { revision: 'saved' };
    }
    if (method === 'zaprettune')return {job:null};
+   if (method === 'update')return {state:'idle',installed:{},upgradable:[],available:false};
    return {};
   }; } };
   const picker = new Function('baseclass', 'E', pickerSource)({ extend: value => value }, E);

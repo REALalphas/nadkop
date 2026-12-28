@@ -279,7 +279,7 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 	z, _ := json.MarshalIndent(args, "", "  ")
 	zapret := len(hosts)+len(zapretIPs) > 0
 	nft, input := networkNFT(c, zapret)
-	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, IPOnDemandRisk: ipOnDemandRisk})
+	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, IPOnDemandRisk: ipOnDemandRisk, AutoUpdate: c.Updates.Auto, UpdateCheckHours: c.Updates.IntervalHours})
 	if err != nil {
 		return Artifacts{}, err
 	}

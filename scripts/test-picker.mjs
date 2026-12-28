@@ -80,6 +80,7 @@ try {
    if (method === 'nodes') return window.failRefresh ? { error: 'Source unavailable' } : { nodes: window.refreshed };
    if (method === 'check') return window.checkResult || { ok: true, steps: ['config','sources','routes','xray','nfqws','nftables'].map((id, i) => ({ id, title: ['Configuration','Subscriptions','Routes','Xray','Zapret','nftables'][i], state: 'ok', detail: 'Checked', durationMs: i + 1 })) };
    if (method === 'zaprettune')return {job:null};
+   if (method === 'update')return {state:'idle',installed:{},upgradable:[],available:false};
    if (method === 'validate') {window.validated=structuredClone(args[0]);return {ok:true};}
    if (method === 'save') { if(window.saveError)return window.saveError; window.saved = structuredClone({ config: args[0], nodes: args[1] }); return { revision: 'new', servers: window.saveServers }; }
    return {};

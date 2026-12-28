@@ -10,8 +10,8 @@
 
 var api = {};
 [['get', []], ['validate',['config']], ['status', []], ['identity', []], ['save', ['config', 'nodes', 'revision']],
- ['geodata', []], ['updategeo', ['geodata']], ['probe', ['refs', 'mode', 'url']], ['zaprettune', ['action','wan','targets','protocols','revision','job','strategy']], ['import', ['content']], ['addsource', ['content', 'revision', 'options']], ['nodes', []], ['check', []], ['service', ['action']]].forEach(function(m) {
- api[m[0]] = rpc.declare({ object: 'nadkop', method: m[0], params: m[1], expect: { '': {} }, nobatch: m[0] === 'probe' || m[0] === 'zaprettune', reject: true });
+ ['geodata', []], ['updategeo', ['geodata']], ['update', ['action']], ['probe', ['refs', 'mode', 'url']], ['zaprettune', ['action','wan','targets','protocols','revision','job','strategy']], ['import', ['content']], ['addsource', ['content', 'revision', 'options']], ['nodes', []], ['check', []], ['service', ['action']]].forEach(function(m) {
+ api[m[0]] = rpc.declare({ object: 'nadkop', method: m[0], params: m[1], expect: { '': {} }, nobatch: m[0] === 'probe' || m[0] === 'zaprettune' || m[0] === 'update', reject: true });
 });
 
 function checked(promise) {
@@ -85,6 +85,7 @@ return view.extend({
   var selectedRule = -1, poolQuery = '', poolSource = '', onlyPinned = false;
   config.sources = config.sources || []; config.rules = config.rules || [];
   config.zapretArgs = config.zapretArgs || [];
+  config.updates = config.updates || {};
 	config.transparent = config.transparent || { enabled:false, interfaces:[], ipv6:true, killSwitch:true };
 	function networkValue(key,value) { config.transparent[key]=value;changed(); }
   var deviceMap = new form.JSONMap({ settings:{} });
@@ -148,7 +149,7 @@ return view.extend({
       var state = ruleView(rule); clearTimeout(state.probeTimer); state.probe = null;
      });
      probeQueue = []; draftState(false);
-     if (poll.remove) { poll.remove(pollStatus); poll.remove(pollTune); }
+     if (poll.remove) { poll.remove(pollStatus); poll.remove(pollTune); poll.remove(pollUpdate); }
      var replacement = editorView.render([JSON.parse(JSON.stringify(savedState)), data[1], data[2], data[3]]);
      root.replaceWith(replacement);
     })
@@ -189,7 +190,7 @@ return view.extend({
      if (Object.prototype.hasOwnProperty.call(b, '_nadkopDisabled')) { b.disabled = b._nadkopDisabled; delete b._nadkopDisabled; }
     });root.querySelectorAll('.cbi-dropdown').forEach(function(el){
      if(Object.prototype.hasOwnProperty.call(el,'_nadkopInert')){el.inert=el._nadkopInert;delete el._nadkopInert;}
-    });paintActionCompatibility();tuneControls();
+    });paintActionCompatibility();tuneControls();updateControls();
    });
   }
   var statusRendered = '';
@@ -361,6 +362,82 @@ return view.extend({
   ]);
   var zapretEditor=area(config.zapretArgs.join('\n'),function(v){config.zapretArgs=v.split('\n').map(function(a){return a.trim();}).filter(Boolean);changed();paintActionCompatibility();},7);
   tuneControls();
+  var updateState=null,updatePending=false,updateRefreshing=false,updateRendered='';
+  var updateStatusLine=E('p',{role:'status','aria-live':'polite'},['Version information has not been loaded yet.']);
+  var updateMetaLine=E('small',{});
+  function updateActive(){return updateState&&['checking','downloading','installing'].indexOf(updateState.state)>=0;}
+  function updateCall(action){return checked(api.update(action));}
+  function updateVersionLabel(v){
+   if(!v)return '—';
+   var parts=[];
+   if(v.ui)parts.push('UI '+v.ui);
+   if(v.core)parts.push('core '+v.core);
+   if(v.nfqws)parts.push('nfqws '+v.nfqws);
+   return parts.length?parts.join(', '):'—';
+  }
+  function updateControls(){
+   var active=!!updateActive();
+   tuneSet(updateCheckBtn,'disabled',busy||updatePending||active);
+   tuneSet(updateApplyBtn,'disabled',busy||updatePending||active||!(updateState&&updateState.available&&!updateState.downgrade));
+   tuneSet(updateApplyBtn,'hidden',!(updateState&&updateState.available&&!updateState.downgrade));
+  }
+  function showUpdate(s){
+   if(!s||typeof s!=='object')return;
+   updateState=s;
+   var signature=JSON.stringify([s.state,s.message,s.available,s.downgrade,s.uiUpdated,s.lastCheckAt,s.installed,s.latest&&s.latest.tag,s.upgradable]);
+   if(signature===updateRendered){updateControls();return;}
+   updateRendered=signature;
+   var text=s.message||'';
+   if(!text){
+    if(s.state==='idle')text='Updates have not been checked yet.';
+    else if(s.state==='available'&&s.latest)text='Update '+s.latest.tag+' is available.';
+    else if(s.state==='up_to_date')text='Nadkop is up to date.';
+    else if(s.state==='completed')text=s.uiUpdated?'Updated. Reload the LuCI page to load the new interface.':'Update completed.';
+    else if(s.state==='failed')text=s.error||'Update failed.';
+   }
+   updateStatusLine.textContent=text;
+   var meta=[];
+   var inst=updateVersionLabel(s.installed);
+   if(inst!=='—')meta.push('Installed: '+inst);
+   if(s.latest&&s.latest.tag)meta.push('Latest: '+s.latest.tag);
+   if(s.lastCheckAt)meta.push('Checked: '+new Date(s.lastCheckAt*1000).toLocaleString());
+   updateMetaLine.textContent=meta.join(' · ');
+   updateControls();
+  }
+  function updateOperation(fn){
+   if(updatePending)return Promise.resolve();
+   updatePending=true;updateControls();
+   return Promise.resolve().then(fn).catch(function(err){
+    updateStatusLine.textContent='Update check error: '+(err.message||String(err));
+    notifyError(err);
+   }).finally(function(){updatePending=false;updateControls();});
+  }
+  function refreshUpdate(){
+   if(updatePending||updateRefreshing)return Promise.resolve();
+   updateRefreshing=true;
+   return updateCall('status').then(function(result){
+    if(!updatePending)showUpdate(result);
+   }).catch(function(){}).finally(function(){updateRefreshing=false;updateControls();});
+  }
+  var updateCheckBtn=button('Check for updates',function(){
+   return updateOperation(function(){return updateCall('check').then(showUpdate);});
+  });
+  var updateApplyBtn=button('Update now',function(){
+   if(busy||updatePending||!updateState||!updateState.available)return;
+   var tag=updateState.latest&&updateState.latest.tag?updateState.latest.tag:'latest';
+   ui.showModal('Install Nadkop '+tag+'?',[
+    E('p',{},['Packages will be downloaded over HTTPS, verified against SHA256 checksums, and installed. Your configuration, subscriptions, and rules are preserved. Running services restart briefly.']),
+    E('div',{'class':'right'},[button('Cancel',function(){ui.hideModal();}),button('Install update',function(){
+     ui.hideModal();
+     return updateOperation(function(){return updateCall('apply').then(showUpdate);});
+    },true)])
+   ]);
+  },true);
+  var updateBox=E('div',{'class':'nk-updates'},[
+   updateStatusLine,updateMetaLine,
+   E('div',{'class':'nk-toolbar'},[updateCheckBtn,updateApplyBtn])
+  ]);
+  updateControls();
   function restoreActionFocus(previous, scope, selector, fallback) {
    if (!previous || (document.activeElement !== document.body && document.activeElement !== previous)) return;
    var control = scope && scope.querySelector(selector);
@@ -1131,6 +1208,14 @@ return view.extend({
     settingsSection('Subscriptions','',[
      settingField('Update every, hours',input(config.updateIntervalHours||0,function(v){config.updateIntervalHours=Number(v);changed();},'number'), '0 — manually; 1 to 168 — automatically.')
     ]),
+    settingsSection('Updates','Check for and install verified Nadkop releases over HTTPS. Configuration and subscriptions are preserved.',[
+     updateBox,
+     settingField('Automatic updates',select(config.updates.auto?'on':'off',[['off','Disabled'],['on','Enabled']],function(v){config.updates=config.updates||{};config.updates.auto=v==='on';changed();}), 'When enabled, the updater periodically checks for a newer release and installs it automatically after saving and applying.'),
+     settingField('Check interval, hours',input(config.updates.intervalHours||0,function(v){config.updates=config.updates||{};config.updates.intervalHours=Number(v);changed();},'number'), '0 — default (24 hours); 1 to 168 — custom interval.'),
+     E('details',{},[E('summary',{},['Update source']),
+      settingField('Update server URL',input(config.updates.url||'',function(v){config.updates=config.updates||{};config.updates.url=v;changed();},'url'), 'Optional HTTPS mirror URL hosting latest.json or get-nadkop.sh. Leave empty for the default GitHub Pages mirror.')
+     ])
+    ]),
     settingsSection('Zapret','Used only in rules with the "Zapret" action.',[
      settingField('Internet uplink device',deviceSelector('wan_device',config.wanInterface||'',false,function(v){config.wanInterface=v;changed();paintActionCompatibility();}), 'Select the WAN device the router uses to reach the internet.'),
      settingField('Zapret strategy',zapretEditor, 'nfqws parameters for your provider: one argument per line.'),
@@ -1216,9 +1301,11 @@ return view.extend({
   setTimeout(function(){if(root.isConnected)loadGeoCatalogue().then(renderGeoSettings).catch(function(){});},0);
   function pollStatus() { if (root.isConnected && !busy) return refresh().catch(function() {}); }
   function pollTune() {if(!root.isConnected||tunePending)return;if(!tuneBox.offsetParent&&!tuneActive())return;return refreshTune();}
+  function pollUpdate() {if(!root.isConnected||updatePending)return;if(!updateBox.offsetParent&&!updateActive())return;return refreshUpdate();}
   poll.add(pollStatus, 5);
   poll.add(pollTune, 2);
-  setTimeout(function(){if(root.isConnected)refreshTune();},0);
+  poll.add(pollUpdate, 3);
+  setTimeout(function(){if(root.isConnected){refreshTune();refreshUpdate();}},0);
   return root;
  }
 });

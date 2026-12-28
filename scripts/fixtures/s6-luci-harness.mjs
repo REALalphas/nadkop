@@ -201,6 +201,7 @@ export async function s6OpenFixture(browser, sources, options = {}) {
   async function s6Dispatch(method, params) {
     if (options.rpcHandler) { const result = await options.rpcHandler(method, params, state); if (result !== undefined) return result; }
     if (method === 'zaprettune') return { job: null };
+    if (method === 'update') return { state: 'idle', installed: {}, upgradable: [], available: false };
     if (method === 'get') return structuredClone({ config: state.config, nodes: state.nodes, servers: state.servers, revision: state.revision });
     if (method === 'status') return structuredClone(state.status);
     if (method === 'identity') return { id: 's6-synthetic-device-000000', os: 'S6', version: 'test', model: 'Mock' };
