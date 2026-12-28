@@ -55,6 +55,7 @@ try {
     return structuredClone({ source, revision, servers: window.summaries, existing });
    }
    if (method === 'zaprettune')return {job:null};
+   if (method === 'update')return {state:'idle',installed:{},upgradable:[],available:false};
    if (method === 'validate')return {ok:true};
    if (method === 'save') {
     window.saveCalls++;

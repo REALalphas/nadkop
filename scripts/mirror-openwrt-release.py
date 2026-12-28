@@ -2,6 +2,7 @@
 """Prepare a static mirror of an already published OpenWrt release."""
 
 import hashlib
+import json
 from pathlib import Path
 import re
 import shutil
@@ -49,14 +50,24 @@ def mirror(assets, site, tag):
     if replacements != 1:
         raise ValueError('Missing expected default release URL in get-nadkop.sh')
 
+    manifest = json.dumps({
+        'tag': tag,
+        'core': versions['CORE'],
+        'ui': ui,
+        'nfqws': versions['NFQWS'],
+        'baseURL': f'{MIRROR}/{release_path}',
+    }, indent=2) + '\n'
+
     release = site / release_path
     release.mkdir(parents=True, exist_ok=True)
     (release / 'get-nadkop.sh').write_text(getter)
+    (release / 'latest.json').write_text(manifest, encoding='utf-8')
     for name in names[1:] + ['source.tar.gz']:
         shutil.copyfile(assets / name, release / name)
     (release / 'sha256sums').write_text(''.join(
-        f'{sha256(release / name)}  {name}\n' for name in sorted(names + ['source.tar.gz'])))
+        f'{sha256(release / name)}  {name}\n' for name in sorted(names + ['latest.json', 'source.tar.gz'])))
     (site / 'get-nadkop.sh').write_text(getter)
+    (site / 'latest.json').write_text(manifest, encoding='utf-8')
     page = LANDING_PAGE.read_text(encoding='utf-8')
     (site / 'index.html').write_text(
         page.replace('@TAG@', tag).replace('@MIRROR@', MIRROR), encoding='utf-8')

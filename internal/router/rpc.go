@@ -37,6 +37,7 @@ var signature = map[string]any{
 	"zaprettune": map[string]any{"action": "", "wan": "", "targets": []any{}, "protocols": []any{}, "revision": "", "job": "", "strategy": ""},
 	"identity":   map[string]any{},
 	"service":    map[string]any{"action": ""},
+	"update":     map[string]any{"action": ""},
 }
 
 type request struct {
@@ -213,6 +214,17 @@ func (b backend) call(ctx context.Context, method string, r request) (any, error
 			return b.tuneSelect(r)
 		default:
 			return nil, errors.New("Unknown Zapret tuning action")
+		}
+	case "update":
+		switch r.Action {
+		case "", "status":
+			return b.selfUpdateStatus(ctx), nil
+		case "check":
+			return b.checkSelfUpdate(ctx, fetchUpdateManifest)
+		case "apply":
+			return b.startSelfUpdateWorker(ctx)
+		default:
+			return nil, errors.New("Unknown update action")
 		}
 	case "addsource":
 		return b.addSource(ctx, r)

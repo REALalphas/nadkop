@@ -26,7 +26,7 @@ func run() error {
 		return err
 	}
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: nadkop validate|nodes|generate|apply|updater|network|monitor|rpc")
+		return fmt.Errorf("usage: nadkop validate|nodes|generate|apply|updater|update|network|monitor|rpc")
 	}
 	command := os.Args[1]
 	if command == "zapret-worker" || command == "zapret-guard" {
@@ -36,6 +36,57 @@ func run() error {
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 		defer cancel()
 		return router.ZapretTune(ctx, command, os.Args[2])
+	}
+	if command == "update-worker" {
+		if len(os.Args) != 2 {
+			return fmt.Errorf("unexpected arguments")
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		defer cancel()
+		return router.RunSelfUpdate(ctx)
+	}
+	if command == "update" {
+		action := "check"
+		if len(os.Args) > 3 {
+			return fmt.Errorf("usage: nadkop update [status|check|apply]")
+		}
+		if len(os.Args) == 3 {
+			action = os.Args[2]
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		defer cancel()
+		switch action {
+		case "status":
+			s := router.SelfUpdateStatusCLI(ctx)
+			fmt.Printf("state=%s installed=%s/%s/%s", s.State, s.Installed.Core, s.Installed.UI, s.Installed.NFQWS)
+			if s.Latest != nil {
+				fmt.Printf(" latest=%s", s.Latest.Tag)
+			}
+			if s.Message != "" {
+				fmt.Printf(" %s", s.Message)
+			}
+			fmt.Println()
+			return nil
+		case "check":
+			s, err := router.CheckSelfUpdateCLI(ctx)
+			if err != nil {
+				return err
+			}
+			fmt.Println(s.Message)
+			if s.Available {
+				fmt.Println("Run `nadkop update apply` to install.")
+			}
+			return nil
+		case "apply":
+			if err := router.RunSelfUpdate(ctx); err != nil {
+				return err
+			}
+			s := router.SelfUpdateStatusCLI(ctx)
+			fmt.Println(s.Message)
+			return nil
+		default:
+			return fmt.Errorf("usage: nadkop update [status|check|apply]")
+		}
 	}
 	if command == "apply" || command == "updater" {
 		if len(os.Args) != 2 {

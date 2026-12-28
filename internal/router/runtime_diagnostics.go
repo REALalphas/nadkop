@@ -116,5 +116,12 @@ func (b backend) runtimeChecks(ctx context.Context, run commandRunner, instances
 		}
 		checks = append(checks, b.actionCheck(filepath.Join(b.runtime, "update-status.json"), "updater", "Last subscription update", instances))
 	}
+	if err == nil && plan.AutoUpdate {
+		if running("updater") {
+			add("runtime-self-update", "Software auto-updates", "ok", "Automatic Nadkop update checks are enabled.")
+		} else {
+			add("runtime-self-update", "Software auto-updates", "error", "Software auto-updates are enabled, but the updater process is not running. Restart the service.")
+		}
+	}
 	return checks
 }

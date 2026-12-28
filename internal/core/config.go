@@ -55,6 +55,7 @@ type PickerSettings struct {
 type Config struct {
 	Transparent         TransparentSettings `json:"transparent,omitempty"`
 	UpdateIntervalHours int                 `json:"updateIntervalHours,omitempty"`
+	Updates             UpdateSettings      `json:"updates,omitempty"`
 	Geodata             GeoSettings         `json:"geodata,omitempty"`
 	Sources             []Source            `json:"sources"`
 	Rules               []Rule              `json:"rules"`
@@ -105,6 +106,16 @@ func ReadConfig(r io.Reader) (Config, error) {
 	}
 	if c.UpdateIntervalHours < 0 || c.UpdateIntervalHours > 168 {
 		return c, fmt.Errorf("updateIntervalHours must be between 0 and 168")
+	}
+	if c.Updates.IntervalHours < 0 || c.Updates.IntervalHours > 168 {
+		return c, fmt.Errorf("updates.intervalHours must be between 0 and 168")
+	}
+	if c.Updates.URL != "" {
+		normalized, err := ValidateUpdateURL(c.Updates.URL)
+		if err != nil {
+			return c, err
+		}
+		c.Updates.URL = normalized
 	}
 	seen := map[string]bool{}
 	for _, refs := range [][]string{c.Picker.Pinned, c.Picker.Order} {

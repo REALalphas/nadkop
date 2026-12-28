@@ -444,7 +444,17 @@ class ReleaseWorkflowTest(unittest.TestCase):
         site = self.work / 'site'
         mirrored = site / 'releases' / f'v{ver}'
         self.assertEqual({p.name for p in mirrored.iterdir()}, expected | {
-            'get-nadkop.sh', 'install-openwrt.sh', 'sha256sums', 'source.tar.gz'})
+            'get-nadkop.sh', 'install-openwrt.sh', 'latest.json', 'sha256sums', 'source.tar.gz'})
+        import json
+        manifest = json.loads((site / 'latest.json').read_text(encoding='utf-8'))
+        self.assertEqual(manifest, json.loads((mirrored / 'latest.json').read_text(encoding='utf-8')))
+        self.assertEqual(manifest, {
+            'tag': f'v{ver}',
+            'core': self.version('nadkop'),
+            'ui': self.version('luci-app-nadkop'),
+            'nfqws': self.version('nadkop-nfqws'),
+            'baseURL': f'https://realalphas.github.io/nadkop/releases/v{ver}',
+        })
         getter = (site / 'get-nadkop.sh').read_text()
         self.assertEqual(getter, (mirrored / 'get-nadkop.sh').read_text())
         self.assertIn(f'BASE_URL="${{1:-https://realalphas.github.io/nadkop/releases/v{ver}}}"', getter)
