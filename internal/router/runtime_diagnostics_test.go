@@ -95,3 +95,62 @@ func TestRuntimeDiagnosticsReflectAppliedZapret(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimeDiagnosticsChecksForwardGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		killSw    string
+		hasGuard  bool
+		wantState string
+	}{
+		{name: "default-missing", hasGuard: false, wantState: "error"},
+		{name: "default-present", hasGuard: true, wantState: "ok"},
+		{name: "enabled-missing", killSw: `,"killSwitch":true`, hasGuard: false, wantState: "error"},
+		{name: "disabled-missing", killSw: `,"killSwitch":false`, hasGuard: false, wantState: "ok"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := fixture(t)
+			current := filepath.Join(b.runtime, "current")
+			if err := os.MkdirAll(current, 0700); err != nil {
+				t.Fatal(err)
+			}
+			runtimeJSON := `{"transparent":{"enabled":true,"interfaces":["br-lan"],"port":12345,"dnsPort":1053,"dnsUpstream":"127.0.0.1","ipv6":false` + tc.killSw + `},"socksPort":1080}`
+			if err := os.WriteFile(filepath.Join(current, "runtime.json"), []byte(runtimeJSON), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(current, "xray.json"), []byte(`{}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			run := func(_ context.Context, name string, args ...string) ([]byte, error) {
+				text := strings.Join(args, " ")
+				switch {
+				case filepath.Base(name) == "ubus":
+					return []byte(`{"nadkop":{"instances":{"xray":{"running":true,"pid":1}}}}`), nil
+				case strings.Contains(text, "list chain inet nadkop forward_guard"):
+					if !tc.hasGuard {
+						return nil, errors.New("no such chain")
+					}
+					return []byte("chain forward_guard {}"), nil
+				case strings.Contains(text, "list chain inet fw4 input"):
+					return []byte(`iifname { "br-lan" } meta mark & 0x10000 == 0x10000 accept comment "nadkop-tproxy"`), nil
+				case strings.Contains(text, "rule show"):
+					return []byte(`[{"priority":10000,"table":100,"src":"all","fwmark":"0x10000","fwmask":"0x10000"}]`), nil
+				case strings.Contains(text, "route show"):
+					return []byte(`[{"table":100,"type":"local","dst":"default","dev":"lo"}]`), nil
+				}
+				return nil, nil
+			}
+			status := b.statusWith(context.Background(), run, filepath.Join(b.runtime, "missing-queue")).(map[string]any)
+			checks := status["runtimeChecks"].([]diagnosticStep)
+			for _, check := range checks {
+				if check.ID == "runtime-lan" {
+					if check.State != tc.wantState {
+						t.Fatalf("runtime-lan state=%s want=%s detail=%q", check.State, tc.wantState, check.Detail)
+					}
+					return
+				}
+			}
+			t.Fatal("runtime-lan check missing")
+		})
+	}
+}

@@ -77,7 +77,7 @@ return view.extend({
   var selectedRule = -1, poolQuery = '', poolSource = '', onlyPinned = false;
   config.sources = config.sources || []; config.rules = config.rules || [];
   config.zapretArgs = config.zapretArgs || [];
-	config.transparent = config.transparent || { enabled:false, interfaces:[], ipv6:true };
+	config.transparent = config.transparent || { enabled:false, interfaces:[], ipv6:true, killSwitch:true };
 	function networkValue(key,value) { config.transparent[key]=value;changed(); }
   var deviceMap = new form.JSONMap({ settings:{} });
   var deviceSection = deviceMap.section(form.NamedSection,'settings','settings');
@@ -992,8 +992,9 @@ return view.extend({
     var selection = chosen.length>1 ? field('Server selection', select((r.selection || {}).mode || 'priority', [
      ['priority','By availability: 1 → last'],['ping','Ping test'],['url','URL test']
     ],function(value){r.selection=r.selection||{};r.selection.mode=value;if(value==='url'&&!r.selection.url)r.selection.url='https://connectivitycheck.gstatic.com/generate_204';changed();rules();checkRule(r);}),
-     'First available or fastest server. See diagnostics for details.') : '';
-    var testURL = chosen.length>1 && r.selection && r.selection.mode==='url' ? field('Check URL',input(r.selection.url || '',function(value){r.selection.url=value;changed();checkRule(r,600);},'url')) : '';
+     'First available (switches down after 2 failed checks) or fastest server. For geo-restricted services, use priority order with supported regions or URL test.') : '';
+    var testURL = chosen.length>1 && r.selection && r.selection.mode==='url' ? field('Check URL',input(r.selection.url || '',function(value){r.selection.url=value;changed();checkRule(r,600);},'url'),
+     'Must return HTTP 2xx without redirect; use a region-aware endpoint to exclude geo-blocked exits.') : '';
     var addServer = E('button', { type:'button', 'class':'cbi-button cbi-button-neutral nk-action', 'data-choose-rule':String(i),
      click:function() { chooseRule(i); } }, [picker.icon('server'), chosen.length ? 'Add server' : 'Select server']);
     var refreshServers=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-action nk-server-refresh',
@@ -1111,6 +1112,7 @@ return view.extend({
      settingField('Apply rules to the home network',select(config.transparent.enabled?'on':'off',[['off','Disabled'],['on','Enabled']],function(v){networkValue('enabled',v==='on');}), 'Before enabling, disable flow offloading in the OpenWrt firewall settings.'),
      settingField('Home network devices',deviceSelector('lan_devices',config.transparent.interfaces||[],true,function(v){networkValue('interfaces',v);}), 'Select the home network bridge, usually br-lan, plus the guest network if needed. Do not add the internet interface here.'),
      settingField('IPv6 traffic',select(config.transparent.ipv6?'on':'off',[['on','By Nadkop rules'],['off','Block']],function(v){networkValue('ipv6',v==='on');}), 'Blocking applies only to the selected devices and prevents bypassing the rules via IPv6.'),
+     settingField('VPN leak protection (kill switch)',select(config.transparent.killSwitch!==false?'on':'off',[['on','Enabled'],['off','Disabled']],function(v){networkValue('killSwitch',v==='on');}), 'Drops forwarded marked and FakeDNS traffic if policy routing disappears, blocks unmapped FakeDNS addresses, and blocks SVCB/HTTPS DNS queries.'),
      settingField('If no rule matches',select(config.default||'direct',[['direct','Direct'],['block','Block']],function(v){config.default=v;changed();}), 'What to do with connections that match no rule.'),
      E('details',{},[E('summary',{},['Exceptions']),
       settingField('Direct addresses',area((config.transparent.bypass||[]).join('\n'),function(v){networkValue('bypass',v.split(/[\s,]+/).filter(Boolean));},3), 'IPs or CIDR subnets, one per line. These addresses bypass the rules. Local and private networks are already excluded.')

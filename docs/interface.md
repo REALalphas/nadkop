@@ -8,11 +8,17 @@ provides five tabs: Rules, Subscriptions, Settings, Import and Diagnostics.
 Rules are evaluated from top to bottom; reorder them with the arrow controls
 or drag handles. Domains, IP/CIDR ranges and geodata sets within a rule are
 alternatives. Each condition can be disabled while keeping its saved values.
+Place domain `proxy` rules (such as Google AI / Gemini / Antigravity) above
+regional `direct` IP/GeoIP rules; see [Google AI and DoH/DoT](google-ai-and-doh.md)
+for recommended domains and FakeDNS notes.
 
 Choose Direct, VPN, Block or Zapret. VPN rules use one server or a group. Groups
-can choose the first available server or the server with the lowest measured
-HTTP latency. The URL mode lets you choose the probe endpoint. Failed groups
-block traffic rather than silently switching to a direct connection.
+can choose the first available server (priority order, requiring two consecutive
+failed checks before switching down to a fallback) or the server with the lowest
+measured HTTP latency. The URL mode lets you choose a custom HTTP 2xx probe
+endpoint—useful for excluding geo-restricted exits that still pass the default
+connectivity check. Failed groups block traffic rather than silently switching to
+a direct connection.
 
 The server picker supports search, subscription filters, pins and ordering.
 Country flags are bundled with the app and served locally; system emoji provide

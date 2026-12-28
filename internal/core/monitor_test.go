@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -282,6 +283,295 @@ func TestMonitorStatusTmpRunRoot(t *testing.T) {
 		case <-deadline:
 			t.Fatalf("monitor status unavailable: %v", err)
 		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func TestMonitorPriorityFailoverHysteresis(t *testing.T) {
+	manifest := HealthManifest{Groups: []HealthGroup{
+		{Tag: "priority", Mode: "priority", URL: "https://probe.test/204", Members: []HealthMember{{"a", "out-a"}, {"b", "out-b"}, {"c", "out-c"}}},
+		{Tag: "ping", Mode: "ping", URL: "https://probe.test/204", Members: []HealthMember{{"a", "out-a"}, {"b", "out-b"}}},
+	}}
+	state := newMonitorState()
+	run := func(avail map[string]ProbeResult) (map[string]string, bool) {
+		t.Helper()
+		applied := map[string]string{}
+		confirming, err := monitorCycleWithState(context.Background(), manifest, state, func(_ context.Context, _ HealthManifest, m HealthMember, _ string) ProbeResult {
+			return avail[m.ID]
+		}, func(_ context.Context, _, group, tag string) error {
+			applied[group] = tag
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("monitorCycleWithState: %v", err)
+		}
+		return applied, confirming
+	}
+
+	// Cycle 1: initial selection picks primary immediately.
+	got, confirming := run(map[string]ProbeResult{
+		"a": {Available: true, DelayMS: 40},
+		"b": {Available: true, DelayMS: 10},
+		"c": {Available: true, DelayMS: 20},
+	})
+	if got["priority"] != "out-a" || got["ping"] != "out-b" || confirming {
+		t.Fatalf("initial cycle: got=%v confirming=%v", got, confirming)
+	}
+
+	// Cycle 2: single transient failure on primary holds out-a and requests confirmation.
+	// Ping mode is unaffected and switches immediately.
+	got, confirming = run(map[string]ProbeResult{
+		"a": {Available: false, Reason: "5s timeout"},
+		"b": {Available: true, DelayMS: 10},
+		"c": {Available: true, DelayMS: 20},
+	})
+	if got["priority"] != "out-a" || !confirming {
+		t.Fatalf("single blip should hold primary: got=%v confirming=%v", got, confirming)
+	}
+
+	// Cycle 3: primary recovers -> stays on out-a and resets failure streak.
+	got, confirming = run(map[string]ProbeResult{
+		"a": {Available: true, DelayMS: 40},
+		"b": {Available: true, DelayMS: 10},
+		"c": {Available: true, DelayMS: 20},
+	})
+	if got["priority"] != "out-a" || confirming {
+		t.Fatalf("recovery after single blip: got=%v confirming=%v", got, confirming)
+	}
+
+	// Cycle 4: another single blip still holds out-a because the streak was reset.
+	got, confirming = run(map[string]ProbeResult{
+		"a": {Available: false, Reason: "5s timeout"},
+		"b": {Available: true, DelayMS: 10},
+		"c": {Available: true, DelayMS: 20},
+	})
+	if got["priority"] != "out-a" || !confirming {
+		t.Fatalf("reset streak should hold again: got=%v confirming=%v", got, confirming)
+	}
+
+	// Cycle 5: second consecutive failure confirms failover to out-b.
+	got, confirming = run(map[string]ProbeResult{
+		"a": {Available: false, Reason: "5s timeout"},
+		"b": {Available: true, DelayMS: 10},
+		"c": {Available: true, DelayMS: 20},
+	})
+	if got["priority"] != "out-b" || confirming {
+		t.Fatalf("second failure should fail over to out-b: got=%v confirming=%v", got, confirming)
+	}
+
+	// Cycle 6: single failure on fallback out-b holds out-b before dropping to out-c.
+	got, confirming = run(map[string]ProbeResult{
+		"a": {Available: false, Reason: "5s timeout"},
+		"b": {Available: false, Reason: "5s timeout"},
+		"c": {Available: true, DelayMS: 20},
+	})
+	if got["priority"] != "out-b" || !confirming {
+		t.Fatalf("single blip on fallback should hold out-b: got=%v confirming=%v", got, confirming)
+	}
+
+	// Cycle 7: higher-priority primary recovers -> switches back to out-a immediately.
+	got, confirming = run(map[string]ProbeResult{
+		"a": {Available: true, DelayMS: 40},
+		"b": {Available: false, Reason: "5s timeout"},
+		"c": {Available: true, DelayMS: 20},
+	})
+	if got["priority"] != "out-a" || confirming {
+		t.Fatalf("higher-priority recovery should be immediate: got=%v confirming=%v", got, confirming)
+	}
+
+	// Cycle 8: all servers fail -> fail closed to block immediately (never direct).
+	got, confirming = run(map[string]ProbeResult{
+		"a": {Available: false, Reason: "5s timeout"},
+		"b": {Available: false, Reason: "5s timeout"},
+		"c": {Available: false, Reason: "5s timeout"},
+	})
+	if got["priority"] != "block" || got["ping"] != "block" || confirming {
+		t.Fatalf("total failure must fail closed immediately: got=%v confirming=%v", got, confirming)
+	}
+
+	// Cycle 9: recovery from block selects available fallback immediately.
+	got, confirming = run(map[string]ProbeResult{
+		"a": {Available: false, Reason: "5s timeout"},
+		"b": {Available: true, DelayMS: 10},
+		"c": {Available: false, Reason: "5s timeout"},
+	})
+	if got["priority"] != "out-b" || confirming {
+		t.Fatalf("recovery from block should be immediate: got=%v confirming=%v", got, confirming)
+	}
+}
+
+func TestMonitorPriorityHysteresisInitialFallbackAndApplyError(t *testing.T) {
+	manifest := HealthManifest{Groups: []HealthGroup{
+		{Tag: "priority", Mode: "priority", URL: "https://probe.test/204", Members: []HealthMember{{"a", "out-a"}, {"b", "out-b"}}},
+	}}
+	state := newMonitorState()
+	failApply := true
+	var applied string
+
+	run := func(availA, availB bool) (string, bool, error) {
+		applied = ""
+		confirming, err := monitorCycleWithState(context.Background(), manifest, state, func(_ context.Context, _ HealthManifest, m HealthMember, _ string) ProbeResult {
+			if m.ID == "a" {
+				return ProbeResult{Available: availA, DelayMS: 10}
+			}
+			return ProbeResult{Available: availB, DelayMS: 10}
+		}, func(_ context.Context, _, _, tag string) error {
+			applied = tag
+			if failApply {
+				return errors.New("api error")
+			}
+			return nil
+		})
+		return applied, confirming, err
+	}
+
+	// Startup apply failure must not commit an unapplied active server.
+	got, confirming, err := run(true, true)
+	if err == nil || got != "out-a" || confirming {
+		t.Fatalf("expected startup apply error: got=%q confirming=%v err=%v", got, confirming, err)
+	}
+	// Since startup apply failed, falling back on next cycle is still immediate.
+	failApply = false
+	got, confirming, err = run(false, true)
+	if err != nil || got != "out-b" || confirming {
+		t.Fatalf("expected immediate initial fallback after failed startup apply: got=%q confirming=%v err=%v", got, confirming, err)
+	}
+	// Recover to primary out-a.
+	got, confirming, err = run(true, true)
+	if err != nil || got != "out-a" || confirming {
+		t.Fatalf("expected immediate recovery to out-a: got=%q confirming=%v err=%v", got, confirming, err)
+	}
+	// First failure holds out-a (failures=1).
+	got, confirming, err = run(false, true)
+	if err != nil || got != "out-a" || !confirming {
+		t.Fatalf("expected hold on first failure: got=%q confirming=%v err=%v", got, confirming, err)
+	}
+	// Second failure attempts out-b, but apply fails: state stays on out-a with streak preserved.
+	failApply = true
+	got, confirming, err = run(false, true)
+	if err == nil || got != "out-b" || confirming {
+		t.Fatalf("expected failed switch attempt to out-b: got=%q confirming=%v err=%v", got, confirming, err)
+	}
+	// Next cycle retries switching to out-b immediately without re-holding out-a.
+	failApply = false
+	got, confirming, err = run(false, true)
+	if err != nil || got != "out-b" || confirming {
+		t.Fatalf("expected immediate retry to out-b: got=%q confirming=%v err=%v", got, confirming, err)
+	}
+}
+
+func TestProbeStatusCodesAndNoRedirect(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var code int
+		if _, err := fmt.Sscanf(r.URL.RawQuery, "code=%d", &code); err != nil {
+			code = http.StatusInternalServerError
+		}
+		if code == http.StatusFound {
+			w.Header().Set("Location", "/ok")
+		}
+		w.WriteHeader(code)
+	}))
+	defer target.Close()
+
+	proxy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	go func() {
+		for {
+			c, err := proxy.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				b := make([]byte, 2)
+				if _, err := io.ReadFull(c, b); err != nil {
+					return
+				}
+				methods := make([]byte, int(b[1]))
+				if _, err := io.ReadFull(c, methods); err != nil {
+					return
+				}
+				c.Write([]byte{5, 2})
+				if _, err := io.ReadFull(c, b); err != nil {
+					return
+				}
+				user := make([]byte, int(b[1]))
+				if _, err := io.ReadFull(c, user); err != nil {
+					return
+				}
+				if _, err := io.ReadFull(c, b[:1]); err != nil {
+					return
+				}
+				pass := make([]byte, int(b[0]))
+				if _, err := io.ReadFull(c, pass); err != nil {
+					return
+				}
+				if string(user) != "server-id" || string(pass) != "password" {
+					return
+				}
+				c.Write([]byte{1, 0})
+				hdr := make([]byte, 4)
+				if _, err := io.ReadFull(c, hdr); err != nil {
+					return
+				}
+				var host string
+				switch hdr[3] {
+				case 1:
+					ip := make([]byte, 4)
+					if _, err := io.ReadFull(c, ip); err != nil {
+						return
+					}
+					host = net.IP(ip).String()
+				case 3:
+					if _, err := io.ReadFull(c, hdr[:1]); err != nil {
+						return
+					}
+					name := make([]byte, int(hdr[0]))
+					if _, err := io.ReadFull(c, name); err != nil {
+						return
+					}
+					host = string(name)
+				default:
+					return
+				}
+				port := make([]byte, 2)
+				if _, err := io.ReadFull(c, port); err != nil {
+					return
+				}
+				upstream, err := net.Dial("tcp", net.JoinHostPort(host, fmt.Sprint(int(port[0])*256+int(port[1]))))
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				c.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0})
+				go io.Copy(upstream, c)
+				io.Copy(c, upstream)
+			}(c)
+		}
+	}()
+
+	manifest := HealthManifest{SOCKS: proxy.Addr().String(), Password: "password"}
+	member := HealthMember{ID: "server-id", Tag: "out"}
+	for _, tc := range []struct {
+		code   int
+		avail  bool
+		reason string
+	}{
+		{http.StatusOK, true, ""},
+		{http.StatusNoContent, true, ""},
+		{http.StatusFound, false, "HTTP 302"},
+		{http.StatusBadRequest, false, "HTTP 400"},
+		{http.StatusUnauthorized, false, "HTTP 401"},
+		{http.StatusForbidden, false, "HTTP 403"},
+		{http.StatusUnavailableForLegalReasons, false, "HTTP 451"},
+		{http.StatusInternalServerError, false, "HTTP 500"},
+	} {
+		got := Probe(context.Background(), manifest, member, fmt.Sprintf("%s?code=%d", target.URL, tc.code))
+		if got.Available != tc.avail || got.Reason != tc.reason {
+			t.Fatalf("status %d: got %+v, want avail=%v reason=%q", tc.code, got, tc.avail, tc.reason)
 		}
 	}
 }

@@ -71,6 +71,10 @@ func (b backend) runtimeChecks(ctx context.Context, run commandRunner, instances
 		}
 		if _, err := run(ctx, "/usr/sbin/nft", "list", "chain", "inet", "nadkop", "prerouting"); err != nil {
 			state, detail = "error", "LAN interception chain is missing. Apply the configuration again."
+		} else if plan.Transparent.KillSwitchEnabled() {
+			if _, err := run(ctx, "/usr/sbin/nft", "list", "chain", "inet", "nadkop", "forward_guard"); err != nil {
+				state, detail = "error", "Forward kill-switch guard is missing. Apply the configuration again."
+			}
 		}
 		for _, family := range []string{"-4", "-6"} {
 			if family == "-6" && !plan.Transparent.IPv6 {
