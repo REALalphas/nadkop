@@ -172,10 +172,10 @@ func TestCombinedZapretRuleWithDomainlessL7(t *testing.T) {
 
 	// Verify rules.nft packet cap on both TCP and wildcard UDP queue rules.
 	nft := string(a.NFT)
-	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x70000000 == 0x10000000 tcp dport { 80, 443 } ct original packets 1-10 queue num 200 bypass`) {
+	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x70000000 == 0x10000000 tcp dport { 80, 443 } ct original packets 1-10 counter queue num 200 bypass comment "nadkop:nfqws_queue"`) {
 		t.Fatalf("missing capped TCP queue rule:\n%s", nft)
 	}
-	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x70000000 == 0x10000000 meta l4proto udp ct original packets 1-10 queue num 200 bypass`) {
+	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x70000000 == 0x10000000 meta l4proto udp ct original packets 1-10 counter queue num 200 bypass comment "nadkop:nfqws_queue"`) {
 		t.Fatalf("missing capped wildcard UDP queue rule:\n%s", nft)
 	}
 }

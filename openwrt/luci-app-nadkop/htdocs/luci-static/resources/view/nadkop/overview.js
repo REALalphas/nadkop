@@ -10,8 +10,8 @@
 
 var api = {};
 [['get', []], ['validate',['config', 'mode']], ['status', []], ['identity', []], ['save', ['config', 'nodes', 'revision']],
- ['geodata', ['set', 'query', 'offset', 'limit']], ['updategeo', ['geodata', 'action']], ['update', ['action']], ['probe', ['refs', 'mode', 'url']], ['check_exit', ['refs', 'mode', 'url']], ['test_dns', ['url', 'upstream', 'ipv6']], ['zaprettune', ['action','wan','targets','protocols','revision','job','strategy']], ['import', ['content']], ['addsource', ['content', 'revision', 'options']], ['nodes', []], ['check', []], ['service', ['action']]].forEach(function(m) {
- api[m[0]] = rpc.declare({ object: 'nadkop', method: m[0], params: m[1], expect: { '': {} }, nobatch: m[0] === 'probe' || m[0] === 'check_exit' || m[0] === 'test_dns' || m[0] === 'zaprettune' || m[0] === 'update', reject: true });
+ ['geodata', ['set', 'query', 'offset', 'limit']], ['updategeo', ['geodata', 'action']], ['update', ['action']], ['probe', ['refs', 'mode', 'url']], ['check_exit', ['refs', 'mode', 'url']], ['test_dns', ['url', 'upstream', 'ipv6']], ['trace', ['target', 'network', 'port', 'protocol', 'config']], ['zaprettune', ['action','wan','targets','protocols','revision','job','strategy']], ['import', ['content']], ['addsource', ['content', 'revision', 'options']], ['nodes', []], ['check', []], ['service', ['action']]].forEach(function(m) {
+ api[m[0]] = rpc.declare({ object: 'nadkop', method: m[0], params: m[1], expect: { '': {} }, nobatch: m[0] === 'probe' || m[0] === 'check_exit' || m[0] === 'test_dns' || m[0] === 'trace' || m[0] === 'zaprettune' || m[0] === 'update', reject: true });
 });
 
 function checked(promise) {
@@ -114,6 +114,8 @@ return view.extend({
   var diagnosticBox = E('div', { 'class': 'nk-diagnostics', 'aria-live': 'polite' });
   var shadowingBox = E('div', { 'class': 'nk-shadowing', 'aria-live': 'polite', hidden: '' });
   var runtimeBox = E('ul', { 'class':'nk-runtime-checks', 'aria-live':'polite' });
+  var countersBox = E('div', { 'class': 'nk-counters', 'aria-live': 'polite' });
+  var countersRendered = '';
   var serviceControls = E('div', { 'class': 'nk-toolbar' }), serviceInfo = E('div');
   var poolList = E('div', { 'class': 'nk-picker-list' });
   var poolTarget = E('small', { 'class': 'nk-picker-target', role: 'status' });
@@ -219,8 +221,55 @@ return view.extend({
     });paintActionCompatibility();tuneControls();updateControls();
    });
   }
+  function formatBytes(n) {
+   var v = Number(n) || 0;
+   if (v < 1024) return v + ' B';
+   var units = ['KiB', 'MiB', 'GiB', 'TiB'];
+   var i = -1;
+   do { v /= 1024; i++; } while (v >= 1024 && i < units.length - 1);
+   return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + ' ' + units[i];
+  }
+  function renderCounters(counters) {
+   var sig = JSON.stringify(counters || null);
+   if (sig === countersRendered) return;
+   countersRendered = sig;
+   var keys = counters && typeof counters === 'object' ? Object.keys(counters) : [];
+   if (!keys.length) {
+    domReplace(countersBox, [E('p', { 'class': 'nk-counters-empty' }, ['No active nftables counters (service stopped or table not loaded).'])]);
+    return;
+   }
+   var order = [
+    ['tproxy_tcp', 'TProxy TCP'],
+    ['tproxy_udp', 'TProxy UDP'],
+    ['dns_intercept', 'DNS intercept (53)'],
+    ['dot_return', 'DoT/DoQ return (853)'],
+    ['dot_reject', 'DoT/DoQ reject (853)'],
+    ['forward_guard', 'Forward kill-switch drops'],
+    ['nfqws_queue', 'Zapret nfqws queue']
+   ];
+   var seen = {}, rows = [];
+   order.forEach(function(item) {
+    if (!Object.prototype.hasOwnProperty.call(counters, item[0])) return;
+    seen[item[0]] = true;
+    var c = counters[item[0]] || {};
+    rows.push(E('li', { 'data-counter': item[0] }, [
+     E('strong', {}, [item[1]]),
+     E('span', {}, [(Number(c.packets) || 0).toLocaleString() + ' pkts · ' + formatBytes(c.bytes)])
+    ]));
+   });
+   keys.sort().forEach(function(k) {
+    if (seen[k]) return;
+    var c = counters[k] || {};
+    rows.push(E('li', { 'data-counter': k }, [
+     E('strong', {}, [k]),
+     E('span', {}, [(Number(c.packets) || 0).toLocaleString() + ' pkts · ' + formatBytes(c.bytes)])
+    ]));
+   });
+   domReplace(countersBox, [E('ul', { 'class': 'nk-counter-list' }, rows)]);
+  }
   var statusRendered = '';
   function status(s) {
+   renderCounters(s.counters);
    var instances = s.instances || {}, x = instances.xray, nf = instances.nfqws, running = x && x.running;
    var zapret = nf && nf.running ? 'running' : s.zapretRequired === false ? 'not used' : 'not running';
    var statusText = 'Xray: ' + (running ? 'running' : 'stopped') + ' · Zapret: ' + zapret;
@@ -616,6 +665,127 @@ return view.extend({
     });
    });
   }
+  var tracePending = false;
+  var traceTargetInput = E('input', { 'class': 'cbi-input-text nk-trace-target', type: 'text', placeholder: 'example.com, https://example.com/path, or 1.2.3.4', 'aria-label': 'Route test target' });
+  var traceNetSelect = E('select', { 'class': 'cbi-input-select nk-trace-net', 'aria-label': 'Route test network' }, [
+   E('option', { value: 'tcp', selected: '' }, ['TCP']),
+   E('option', { value: 'udp' }, ['UDP'])
+  ]);
+  var tracePortInput = E('input', { 'class': 'cbi-input-text nk-trace-port', type: 'number', min: '1', max: '65535', placeholder: 'auto (443 for domain)', title: 'Defaults to 443 for domains (80 for http:// URLs); leave blank or enter a port for raw IPs.', 'aria-label': 'Route test port' });
+  var traceProtoSelect = E('select', { 'class': 'cbi-input-select nk-trace-proto', 'aria-label': 'Route test protocol hint' }, [
+   E('option', { value: '', selected: '' }, ['Protocol: auto']),
+   E('option', { value: 'tls' }, ['TLS']),
+   E('option', { value: 'http' }, ['HTTP']),
+   E('option', { value: 'quic' }, ['QUIC']),
+   E('option', { value: 'discord' }, ['Discord']),
+   E('option', { value: 'stun' }, ['STUN']),
+   E('option', { value: 'wireguard' }, ['WireGuard']),
+   E('option', { value: 'dht' }, ['DHT']),
+   E('option', { value: 'unknown' }, ['Unknown'])
+  ]);
+  var traceResultBox = E('div', { 'class': 'nk-trace-result', 'aria-live': 'polite' });
+  var traceButton = button('Test', function() { return runTrace(); }, true);
+  function renderTraceResult(res, source) {
+   var actionLabels = { proxy: 'VPN (proxy)', direct: 'Direct', zapret: 'Zapret', block: 'Block' };
+   var ruleLabel;
+   if (res.ruleIndex >= 0) {
+    ruleLabel = 'Rule ' + (res.ruleIndex + 1) + (res.ruleName ? ': ' + res.ruleName : '');
+   } else if (res.matched && res.reason && res.reason.indexOf('blockEncryptedDNS') === 0) {
+    ruleLabel = 'Encrypted DNS block';
+   } else if (res.matched && res.reason && res.reason.indexOf('killSwitch') === 0) {
+    ruleLabel = 'Kill-switch FakeDNS block';
+   } else if (res.matched && res.reason && res.reason.indexOf('zapret L7 fallback') === 0) {
+    ruleLabel = 'Zapret L7 fallback';
+   } else {
+    ruleLabel = 'Default policy';
+   }
+   var badges = [
+    E('span', { 'class': 'nk-trace-badge', 'data-action': res.action }, [actionLabels[res.action] || res.action])
+   ];
+   if (res.hoisted) badges.push(E('span', { 'class': 'nk-trace-badge is-hoisted' }, ['Hoisted above IP rule']));
+   if (source === 'draft') badges.push(E('span', { 'class': 'nk-trace-badge is-draft' }, ['Unsaved draft']));
+   var rows = [
+    E('div', { 'class': 'nk-trace-head' }, [
+     E('strong', {}, [res.target + (res.port ? ':' + res.port : '') + '/' + res.network + (res.protocol ? ' (' + res.protocol + ')' : '')]),
+     E('div', { 'class': 'nk-trace-badges' }, badges)
+    ]),
+    E('dl', { 'class': 'nk-trace-meta' }, [
+     E('dt', {}, ['Matched rule']), E('dd', {}, [ruleLabel]),
+     E('dt', {}, ['Outbound']), E('dd', {}, [res.resolvedTarget || res.outboundTag || res.action]),
+     E('dt', {}, ['Reason']), E('dd', {}, [res.reason || '—']),
+     E('dt', {}, ['Compiled Xray']), E('dd', {}, [(res.xrayRuleIndex >= 0 ? 'rule #' + (res.xrayRuleIndex + 1) : 'default') + ' → ' + (res.outboundTag || res.action) + ' (' + (res.routingMode || 'AsIs') + ')'])
+    ])
+   ];
+   if (res.nfqwsProfile) {
+    var prof = res.nfqwsProfile;
+    var profState = prof.matched && !prof.warning ? 'ok' : 'warning';
+    rows.push(E('div', { 'class': 'nk-trace-nfqws', 'data-state': profState }, [
+     E('strong', {}, ['nfqws: ']),
+     E('span', {}, [prof.warning || prof.summary || '—'])
+    ]));
+   }
+   if (Array.isArray(res.notes) && res.notes.length > 0) {
+    rows.push(E('ul', { 'class': 'nk-trace-notes' }, res.notes.map(function(note) {
+     return E('li', {}, [note]);
+    })));
+   }
+   domReplace(traceResultBox, rows);
+  }
+  function buildCleanDraftConfig() {
+   var clean = JSON.parse(JSON.stringify(config));
+   clean.sources.forEach(function(s, i) {
+    s.headers = JSON.parse(config.sources[i]._headers || '{}'); delete s._headers;
+    if (s.file) { delete s.url; delete s.headers; delete s.hwid; delete s.format; } else { delete s.file; }
+   });
+   return clean;
+  }
+  function runTrace() {
+   if (tracePending || busy) return Promise.resolve();
+   var target = (traceTargetInput.value || '').trim();
+   if (!target) {
+    domReplace(traceResultBox, [E('p', { role: 'alert', 'class': 'nk-trace-error' }, ['Enter a domain, URL, or IP address to test.'])]);
+    traceTargetInput.focus();
+    return Promise.resolve();
+   }
+   var port = 0;
+   var portRaw = (tracePortInput.value || '').trim();
+   if (portRaw !== '') {
+    port = Number(portRaw);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+     domReplace(traceResultBox, [E('p', { role: 'alert', 'class': 'nk-trace-error' }, ['Port must be an integer between 1 and 65535.'])]);
+     tracePortInput.focus();
+     return Promise.resolve();
+    }
+   }
+   var draft = null;
+   if (draftDirty) {
+    try { draft = buildCleanDraftConfig(); }
+    catch (err) {
+     domReplace(traceResultBox, [E('p', { role: 'alert', 'class': 'nk-trace-error' }, ['Cannot read unsaved draft: ' + (err.message || String(err))])]);
+     return Promise.resolve();
+    }
+   }
+   tracePending = true;
+   traceButton.disabled = true;
+   domReplace(traceResultBox, [E('p', { role: 'status' }, ['Testing route…'])]);
+   return checked(api.trace(target, traceNetSelect.value || 'tcp', port, traceProtoSelect.value || '', draft || undefined)).then(function(resp) {
+    if (!resp || !resp.result) throw new Error('Could not get trace result');
+    renderTraceResult(resp.result, resp.source || (draft ? 'draft' : 'saved'));
+   }).catch(function(err) {
+    domReplace(traceResultBox, [E('p', { role: 'alert', 'class': 'nk-trace-error' }, [err.message || String(err)])]);
+   }).finally(function() {
+    tracePending = false;
+    if (!busy) traceButton.disabled = false;
+   });
+  }
+  [traceTargetInput, tracePortInput].forEach(function(el) {
+   el.addEventListener('keydown', function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); runTrace(); } });
+  });
+  var traceSection = E('div', { 'class': 'nk-trace' }, [
+   E('p', { 'class': 'cbi-value-description' }, ['Simulate how compiled Xray rules and Zapret nfqws profiles handle a domain, URL, or IP without making network requests.']),
+   E('div', { 'class': 'nk-trace-controls' }, [traceTargetInput, traceNetSelect, tracePortInput, traceProtoSelect, traceButton]),
+   traceResultBox
+  ]);
   function sourceTitle(name) {
    var source = config.sources.find(function(s) { return s.name === name; });
    return source && source.title || name;
@@ -2024,6 +2194,11 @@ return view.extend({
    ]],
    ['diagnostics', 'Diagnostics', [
     E('h3', {}, ['Status']), runtimeBox,
+    E('div', { 'class': 'nk-counters-head' }, [
+     E('h3', {}, ['Live traffic counters']),
+     button('Refresh', function() { return refresh(); })
+    ]), countersBox,
+    E('h3', {}, ['Test route']), traceSection,
     E('h3', {}, ['Saved configuration']),
     E('div', { 'class': 'nk-toolbar' }, [button('Check', function() { return diagnose().then(refresh); })]), diagnosticBox,
     E('h3', {}, ['Service']), serviceControls, serviceInfo

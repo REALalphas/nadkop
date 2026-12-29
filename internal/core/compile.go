@@ -37,129 +37,79 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 	return CompileWithAssets(c, nodes, geoPath, defaultListsPathForGeo(geoPath))
 }
 
-func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artifacts, error) {
-	c = c.Active()
-	if c.Default == "" {
-		c.Default = "direct"
-	}
-	if c.SOCKSPort == 0 {
-		c.SOCKSPort = 1080
-	}
-	if err := c.normalizeNetwork(); err != nil {
-		return Artifacts{}, err
-	}
-	hasZapret := false
+type compiledRuleMeta struct {
+	ruleIndex int // -1 for internal, system, or default rules
+	ruleName  string
+	action    string // "direct", "block", "proxy", "zapret", or "" for internal
+	kind      string // "internal", "blockEncryptedDNS", "blockEncryptedDNSIP", "killSwitchFakeDNS", "domain", "ip", "l4"
+	nodeRef   string
+	key       string // "outboundTag" or "balancerTag"
+	target    string
+	hoisted   bool
+	network   string
+	port      string
+	domains   []string
+	ips       []string
+}
+
+type compiledRoutingPlan struct {
+	rules                      []any
+	ruleMeta                   []compiledRuleMeta
+	trailingRules              []any
+	trailingMeta               []compiledRuleMeta
+	balancers                  []any
+	monitor                    HealthManifest
+	probeRefs                  []string
+	hosts                      []string
+	zapretIPs                  []string
+	nfqwsArgs                  []string
+	hasLegacyZapret            bool
+	zapretEnabled              bool
+	profilePorts               map[string][]string
+	hasIPRules                 bool
+	hasDomainRules             bool
+	hasProxyOrBlockDomainRules bool
+	routingMode                string
+	ipOnDemandRisk             *IPOnDemandRisk
+	hasZapret                  bool
+}
+
+type refResolver func(r Rule, ruleIndex int) (key, target, nodeRef string, err error)
+
+func compileRoutingPlan(c Config, geoPath, listsPath string, resolve refResolver, allowMissingAssets bool) (compiledRoutingPlan, error) {
+	var plan compiledRoutingPlan
+	plan.profilePorts = map[string][]string{}
 	for _, r := range c.Rules {
-		hasZapret = hasZapret || r.Action == "zapret"
+		plan.hasZapret = plan.hasZapret || r.Action == "zapret"
 	}
-	nodes = resolveFinalMaskNodes(nodes)
 	var db *GeoDatabase
 	for _, r := range c.Rules {
 		if len(r.Sets) > 0 {
 			var err error
 			db, err = OpenGeoDatabase(geoPath)
 			if err != nil {
-				return Artifacts{}, err
+				if !allowMissingAssets {
+					return plan, err
+				}
+				db = nil
 			}
 			break
 		}
 	}
 
-	references := map[string]string{}
-	aliases := map[string]string{}
-	for _, n := range nodes {
-		if _, _, separator := serverDetails(n); separator {
-			continue
-		}
-		if n.serverID != "" {
-			references[n.serverID] = n.Tag
-		}
-		for _, alias := range n.serverAliases {
-			if previous, ok := aliases[alias]; ok && previous != n.Tag {
-				aliases[alias] = ""
-			} else if !ok {
-				aliases[alias] = n.Tag
-			}
-		}
-	}
-	tags := map[string]bool{"direct": true, "block": true}
-	out := []any{map[string]any{"tag": c.Default, "protocol": map[string]string{"direct": "freedom", "block": "blackhole"}[c.Default]}}
-	other := "block"
-	if c.Default == "block" {
-		other = "direct"
-	}
-	out = append(out, map[string]any{"tag": other, "protocol": map[string]string{"direct": "freedom", "block": "blackhole"}[other]})
-	if hasZapret {
-		for _, raw := range out {
-			ob := raw.(map[string]any)
-			if ob["protocol"] == "freedom" {
-				ob["streamSettings"] = map[string]any{"sockopt": map[string]any{"mark": BypassZapretMark}}
-			}
-		}
-		out = append(out, map[string]any{"tag": "__nadkop:zapret", "protocol": "freedom", "streamSettings": map[string]any{"sockopt": map[string]any{"mark": ZapretMark}}})
-		tags["__nadkop:zapret"] = true
-	}
-	for _, n := range nodes {
-		if _, _, separator := serverDetails(n); separator {
-			continue
-		}
-		if tags[n.Tag] {
-			return Artifacts{}, fmt.Errorf("duplicate outbound tag")
-		}
-		tags[n.Tag] = true
-		n.Location = nil // Subscription display metadata is not an Xray outbound option.
-		if hasZapret || c.Transparent.Enabled {
-			var err error
-			mark := uint32(0)
-			if hasZapret {
-				mark = BypassZapretMark
-			}
-			n, err = markOutbound(n, mark)
-			if err != nil {
-				return Artifacts{}, err
-			}
-		}
-		out = append(out, n)
-	}
-	rules := []any{}
-	balancers := []any{}
-	inbounds := []any{map[string]any{"tag": "socks", "listen": "127.0.0.1", "port": c.SOCKSPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth", "udp": true}, "sniffing": map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true}}}
-	monitor := HealthManifest{API: fmt.Sprintf("127.0.0.1:%d", HealthAPIPort), SOCKS: fmt.Sprintf("127.0.0.1:%d", HealthSOCKSPort)}
-	probeRefs := map[string]bool{}
+	probeSet := map[string]bool{}
 	for _, r := range c.Rules {
 		if len(r.NodeRefs) > 1 {
 			for _, ref := range r.NodeRefs {
-				probeRefs[ref] = true
+				probeSet[ref] = true
 			}
 		}
 	}
-	if len(probeRefs) > 0 {
-		var token [16]byte
-		if _, err := rand.Read(token[:]); err != nil {
-			return Artifacts{}, fmt.Errorf("cannot create monitoring credentials")
-		}
-		monitor.Password = hex.EncodeToString(token[:])
-		out = append(out, map[string]any{"tag": "__nadkop:block", "protocol": "blackhole"})
-		accounts := []any{}
-		refKeys := []string{}
-		for ref := range probeRefs {
-			refKeys = append(refKeys, ref)
-		}
-		sort.Strings(refKeys)
-		for _, ref := range refKeys {
-			accounts = append(accounts, map[string]any{"user": ref, "pass": monitor.Password})
-			if tag := references[ref]; tag != "" {
-				rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{"__nadkop:probe"}, "user": []string{ref}, "outboundTag": tag})
-			}
-		}
-		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{"__nadkop:probe"}, "outboundTag": "block"})
-		inbounds = append(inbounds, map[string]any{"tag": "__nadkop:probe", "listen": "127.0.0.1", "port": HealthSOCKSPort, "protocol": "socks", "settings": map[string]any{"auth": "password", "accounts": accounts, "udp": false}})
+	for ref := range probeSet {
+		plan.probeRefs = append(plan.probeRefs, ref)
 	}
-	hosts := []string{}
-	zapretIPs := []string{}
-	hasIPRules := false
-	hasDomainRules := false
-	hasProxyOrBlockDomainRules := false
+	sort.Strings(plan.probeRefs)
+
 	applyL4 := func(entry map[string]any, network, port string) {
 		if network != "" {
 			entry["network"] = network
@@ -171,7 +121,9 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 
 	type compiledEntry struct {
 		ruleIndex int
+		ruleName  string
 		action    string
+		nodeRef   string
 		key       string
 		target    string
 		domains   []string
@@ -180,22 +132,58 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 		port      string
 		pureL4    bool
 	}
-	emitSplit := func(dst *[]any, e compiledEntry, emitD, emitI bool) {
+	emitSplit := func(dst *[]any, dstMeta *[]compiledRuleMeta, e compiledEntry, emitD, emitI, hoistedD bool) {
 		if emitD && len(e.domains) > 0 {
 			rule := map[string]any{"type": "field", "domain": e.domains, e.key: e.target}
 			applyL4(rule, e.network, e.port)
 			*dst = append(*dst, rule)
+			*dstMeta = append(*dstMeta, compiledRuleMeta{
+				ruleIndex: e.ruleIndex,
+				ruleName:  e.ruleName,
+				action:    e.action,
+				kind:      "domain",
+				nodeRef:   e.nodeRef,
+				key:       e.key,
+				target:    e.target,
+				hoisted:   hoistedD,
+				network:   e.network,
+				port:      e.port,
+				domains:   e.domains,
+			})
 		}
 		if emitI && len(e.ips) > 0 {
 			rule := map[string]any{"type": "field", "ip": e.ips, e.key: e.target}
 			applyL4(rule, e.network, e.port)
 			*dst = append(*dst, rule)
+			*dstMeta = append(*dstMeta, compiledRuleMeta{
+				ruleIndex: e.ruleIndex,
+				ruleName:  e.ruleName,
+				action:    e.action,
+				kind:      "ip",
+				nodeRef:   e.nodeRef,
+				key:       e.key,
+				target:    e.target,
+				network:   e.network,
+				port:      e.port,
+				ips:       e.ips,
+			})
 		}
 	}
-	emitPureL4 := func(dst *[]any, e compiledEntry) {
+	emitPureL4 := func(dst *[]any, dstMeta *[]compiledRuleMeta, e compiledEntry) {
 		rule := map[string]any{"type": "field", e.key: e.target}
 		applyL4(rule, e.network, e.port)
 		*dst = append(*dst, rule)
+		*dstMeta = append(*dstMeta, compiledRuleMeta{
+			ruleIndex: e.ruleIndex,
+			ruleName:  e.ruleName,
+			action:    e.action,
+			kind:      "l4",
+			nodeRef:   e.nodeRef,
+			key:       e.key,
+			target:    e.target,
+			network:   e.network,
+			port:      e.port,
+		})
 	}
 
 	expand := compileExpander(db, c.Rules)
@@ -205,72 +193,80 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 	}
 	tcpDesyncArgs := zapretNonFilterArgs(c.ZapretArgs)
 	var l7Profiles, scopedL7Profiles, l4Profiles [][]string
-	profilePorts := map[string][]string{}
 	trailingAllTCP := false
 	var trailingTCPPorts []string
 	trailingAllUDP := false
 	var trailingUDPPorts []string
+	trailingRuleIdx := -2 // -2 = unset, >=0 = single source rule, -1 = multiple rules
+	trailingRuleName := ""
+	recordTrailingSource := func(idx int, name string) {
+		if trailingRuleIdx == -2 {
+			trailingRuleIdx = idx
+			trailingRuleName = name
+		} else if trailingRuleIdx != idx {
+			trailingRuleIdx = -1
+			trailingRuleName = ""
+		}
+	}
 	entries := make([]compiledEntry, 0, len(c.Rules))
 	expandList := compileListExpander(c.Lists, listsPath, c.Rules)
 	for ruleIndex, r := range c.Rules {
-		domains, ips, err := ruleMatchesWithLists(r, expand, expandList)
-		if err != nil {
-			return Artifacts{}, err
+		var domains, ips []string
+		var err error
+		if allowMissingAssets {
+			domains, ips = ruleMatchesBestEffort(r, expand, expandList)
+		} else {
+			domains, ips, err = ruleMatchesWithLists(r, expand, expandList)
+			if err != nil {
+				return plan, err
+			}
 		}
 		network := r.Network
 		port := strings.Join(r.Ports, ",")
 		skipInline := false
 		if len(ips) > 0 {
-			hasIPRules = true
+			plan.hasIPRules = true
 		}
 		if len(domains) > 0 {
-			hasDomainRules = true
+			plan.hasDomainRules = true
 			if r.Action == "proxy" || r.Action == "block" {
-				hasProxyOrBlockDomainRules = true
+				plan.hasProxyOrBlockDomainRules = true
 			}
 		}
-		key, target := "outboundTag", r.Action
+		key, target, nodeRef, err := resolve(r, ruleIndex)
+		if err != nil {
+			return plan, err
+		}
 		if r.Action == "proxy" && len(r.NodeRefs) > 1 {
-			group := HealthGroup{Tag: fmt.Sprintf("__nadkop:rule-%d", ruleIndex), Mode: "priority", URL: DefaultProbeURL}
+			group := HealthGroup{Tag: target, Mode: "priority", URL: DefaultProbeURL}
 			if r.Selection != nil {
 				group.Mode = r.Selection.Mode
 				if group.Mode == "url" && r.Selection.URL != "" {
 					group.URL = r.Selection.URL
 				}
 			}
-			for _, ref := range r.NodeRefs {
-				group.Members = append(group.Members, HealthMember{ID: ref, Tag: references[ref]})
-			}
-			monitor.Groups = append(monitor.Groups, group)
-			balancers = append(balancers, map[string]any{"tag": group.Tag, "selector": []string{"__nadkop:block"}, "strategy": map[string]any{"type": "random"}})
-			key, target = "balancerTag", group.Tag
-		} else if r.Action == "proxy" {
-			target = r.Node
-			if r.NodeRef != "" {
-				var found bool
-				target, found = references[r.NodeRef]
-				if !found {
-					return Artifacts{}, fmt.Errorf("selected server is missing from the subscription; its reference is retained")
-				}
-			} else if !tags[target] && aliases[target] != "" {
-				target = aliases[target]
-			}
+			plan.monitor.Groups = append(plan.monitor.Groups, group)
+			plan.balancers = append(plan.balancers, map[string]any{"tag": group.Tag, "selector": []string{"__nadkop:block"}, "strategy": map[string]any{"type": "random"}})
 		} else if r.Action == "zapret" {
-			if err := validateDomainlessZapretDefault(c.Default, ruleIndex, r, len(ips)); err != nil {
-				return Artifacts{}, err
+			if !allowMissingAssets {
+				if err := validateDomainlessZapretDefault(c.Default, ruleIndex, r, len(ips)); err != nil {
+					return plan, err
+				}
 			}
 			target = "__nadkop:zapret"
 			for _, d := range domains {
 				switch {
 				case strings.HasPrefix(d, "domain:"):
-					hosts = append(hosts, strings.TrimPrefix(d, "domain:"))
+					plan.hosts = append(plan.hosts, strings.TrimPrefix(d, "domain:"))
 				case strings.HasPrefix(d, "full:"):
-					hosts = append(hosts, "^"+strings.TrimPrefix(d, "full:"))
+					plan.hosts = append(plan.hosts, "^"+strings.TrimPrefix(d, "full:"))
 				default:
-					return Artifacts{}, fmt.Errorf("Rule %s: Zapret does not support regexp/keyword in the selected geosite; select Proxy/Direct/Block or a set without regexp", r.Name)
+					if !allowMissingAssets {
+						return plan, fmt.Errorf("Rule %s: Zapret does not support regexp/keyword in the selected geosite; select Proxy/Direct/Block or a set without regexp", r.Name)
+					}
 				}
 			}
-			zapretIPs = append(zapretIPs, ips...)
+			plan.zapretIPs = append(plan.zapretIPs, ips...)
 			portList := port
 			if portList == "" {
 				portList = "1-65535"
@@ -334,7 +330,7 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 						emitL7(&l7Profiles, "--filter-udp", portList, false, protos, udpDesyncArgs)
 						emitted++
 					}
-					profilePorts["udp"] = append(profilePorts["udp"], portList)
+					plan.profilePorts["udp"] = append(plan.profilePorts["udp"], portList)
 				}
 				if allowTCP && (len(tcpDB) > 0 || len(tcpDL) > 0 || hasUnknown) {
 					if scopeDomainBearing {
@@ -358,15 +354,16 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 						emitL7(&l7Profiles, "--filter-tcp", portList, false, protos, tcpDesyncArgs)
 						emitted++
 					}
-					profilePorts["tcp"] = append(profilePorts["tcp"], portList)
+					plan.profilePorts["tcp"] = append(plan.profilePorts["tcp"], portList)
 				}
-				if emitted == 0 {
-					return Artifacts{}, fmt.Errorf("Rule %s: selected Zapret L7 protocols do not match network %q", r.Name, r.Network)
+				if emitted == 0 && !allowMissingAssets {
+					return plan, fmt.Errorf("Rule %s: selected Zapret L7 protocols do not match network %q", r.Name, r.Network)
 				}
 				dlTCP, dlUDP := domainlessL7Protocols(r.ZapretL7, r.Network)
 				emitTrailingTCP := len(ips) == 0 && len(dlTCP) > 0
 				emitTrailingUDP := len(ips) == 0 && len(dlUDP) > 0
 				if emitTrailingTCP {
+					recordTrailingSource(ruleIndex, r.Name)
 					if port == "" {
 						trailingAllTCP = true
 					} else {
@@ -374,6 +371,7 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 					}
 				}
 				if emitTrailingUDP {
+					recordTrailingSource(ruleIndex, r.Name)
 					if port == "" {
 						trailingAllUDP = true
 					} else {
@@ -400,18 +398,15 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 					prof := []string{"--filter-udp=" + portList}
 					prof = append(prof, udpDesyncArgs...)
 					l4Profiles = append(l4Profiles, prof)
-					profilePorts["udp"] = append(profilePorts["udp"], portList)
+					plan.profilePorts["udp"] = append(plan.profilePorts["udp"], portList)
 				}
 				if allowTCP {
 					prof := []string{"--filter-tcp=" + portList}
 					prof = append(prof, tcpDesyncArgs...)
 					l4Profiles = append(l4Profiles, prof)
-					profilePorts["tcp"] = append(profilePorts["tcp"], portList)
+					plan.profilePorts["tcp"] = append(plan.profilePorts["tcp"], portList)
 				}
 			}
-		}
-		if key == "outboundTag" && !tags[target] {
-			return Artifacts{}, fmt.Errorf("unknown node %q", target)
 		}
 		pureL4 := !skipInline && len(domains) == 0 && len(ips) == 0 && len(r.Lists) == 0 && (network != "" || port != "")
 		if skipInline || (len(domains) == 0 && len(ips) == 0 && !pureL4) {
@@ -419,7 +414,9 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 		}
 		entries = append(entries, compiledEntry{
 			ruleIndex: ruleIndex,
+			ruleName:  r.Name,
 			action:    r.Action,
+			nodeRef:   nodeRef,
 			key:       key,
 			target:    target,
 			domains:   domains,
@@ -446,29 +443,32 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 		}
 		if lastProxyDomainAfterIP < 0 {
 			for _, e := range seg {
-				emitSplit(&rules, e, true, true)
+				emitSplit(&plan.rules, &plan.ruleMeta, e, true, true, false)
 			}
 			return
 		}
 		var hoistedDomains, deferredIPs, trailing []any
+		var hoistedMeta, deferredMeta, trailingMeta []compiledRuleMeta
 		for i, e := range seg {
 			if i < firstIP {
-				emitSplit(&rules, e, true, true)
+				emitSplit(&plan.rules, &plan.ruleMeta, e, true, true, false)
 				continue
 			}
 			if i > lastProxyDomainAfterIP {
-				emitSplit(&trailing, e, true, true)
+				emitSplit(&trailing, &trailingMeta, e, true, true, false)
 				continue
 			}
-			emitSplit(&hoistedDomains, e, true, false)
-			emitSplit(&deferredIPs, e, false, true)
+			emitSplit(&hoistedDomains, &hoistedMeta, e, true, false, i > firstIP)
+			emitSplit(&deferredIPs, &deferredMeta, e, false, true, false)
 		}
-		rules = append(rules, hoistedDomains...)
-		rules = append(rules, deferredIPs...)
-		rules = append(rules, trailing...)
+		plan.rules = append(plan.rules, hoistedDomains...)
+		plan.ruleMeta = append(plan.ruleMeta, hoistedMeta...)
+		plan.rules = append(plan.rules, deferredIPs...)
+		plan.ruleMeta = append(plan.ruleMeta, deferredMeta...)
+		plan.rules = append(plan.rules, trailing...)
+		plan.ruleMeta = append(plan.ruleMeta, trailingMeta...)
 	}
 
-	var ipOnDemandRisk *IPOnDemandRisk
 	var segment []compiledEntry
 	var earliestIP *compiledEntry
 	firstBarrierRule := 0
@@ -487,11 +487,11 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 			}
 			flushSegment(segment)
 			segment = nil
-			emitPureL4(&rules, e)
+			emitPureL4(&plan.rules, &plan.ruleMeta, e)
 			continue
 		}
-		if earliestIP != nil && ipOnDemandRisk == nil && e.action == "proxy" && len(e.domains) > 0 {
-			ipOnDemandRisk = &IPOnDemandRisk{
+		if earliestIP != nil && plan.ipOnDemandRisk == nil && e.action == "proxy" && len(e.domains) > 0 {
+			plan.ipOnDemandRisk = &IPOnDemandRisk{
 				IPRule:      earliestIP.ruleIndex + 1,
 				IPAction:    earliestIP.action,
 				ProxyRule:   e.ruleIndex + 1,
@@ -502,40 +502,52 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 	}
 	flushSegment(segment)
 
-	routing := map[string]any{"domainStrategy": "AsIs", "rules": rules}
-	if hasIPRules {
-		routing["domainStrategy"] = "IPOnDemand"
+	defaultAction := c.Default
+	if defaultAction == "" {
+		defaultAction = "direct"
 	}
-	config := map[string]any{"log": map[string]string{"loglevel": "warning"}, "inbounds": inbounds, "outbounds": out, "routing": routing}
-	addTransparent(config, c)
-	if c.Default == "direct" && (trailingAllTCP || len(trailingTCPPorts) > 0 || trailingAllUDP || len(trailingUDPPorts) > 0) {
-		routingRules := routing["rules"].([]any)
+	if defaultAction == "direct" && (trailingAllTCP || len(trailingTCPPorts) > 0 || trailingAllUDP || len(trailingUDPPorts) > 0) {
+		srcIdx := trailingRuleIdx
+		if srcIdx < 0 {
+			srcIdx = -1
+		}
+		appendTrailing := func(proto, portSpec string) {
+			rule := map[string]any{"type": "field", "network": proto, "outboundTag": "__nadkop:zapret"}
+			if portSpec != "" && portSpec != "*" {
+				rule["port"] = portSpec
+			} else {
+				portSpec = ""
+			}
+			plan.trailingRules = append(plan.trailingRules, rule)
+			plan.trailingMeta = append(plan.trailingMeta, compiledRuleMeta{
+				ruleIndex: srcIdx,
+				ruleName:  trailingRuleName,
+				action:    "zapret",
+				kind:      "zapretL7Fallback",
+				key:       "outboundTag",
+				target:    "__nadkop:zapret",
+				network:   proto,
+				port:      portSpec,
+			})
+		}
 		emitTrailing := func(proto string, all bool, ports []string) {
 			if all {
-				routingRules = append(routingRules, map[string]any{"type": "field", "network": proto, "outboundTag": "__nadkop:zapret"})
+				appendTrailing(proto, "")
 				return
 			}
 			for _, spec := range mergePortSpecs(ports) {
-				rule := map[string]any{"type": "field", "network": proto, "outboundTag": "__nadkop:zapret"}
-				if spec != "*" {
-					rule["port"] = spec
-				}
-				routingRules = append(routingRules, rule)
+				appendTrailing(proto, spec)
 			}
 		}
 		switch {
 		case trailingAllTCP && trailingAllUDP:
-			routingRules = append(routingRules, map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "__nadkop:zapret"})
+			appendTrailing("tcp,udp", "")
 		case !trailingAllTCP && !trailingAllUDP && len(trailingTCPPorts) > 0 && len(trailingUDPPorts) > 0:
 			tcpSpecs := mergePortSpecs(trailingTCPPorts)
 			udpSpecs := mergePortSpecs(trailingUDPPorts)
 			if strings.Join(tcpSpecs, ",") == strings.Join(udpSpecs, ",") {
 				for _, spec := range tcpSpecs {
-					rule := map[string]any{"type": "field", "network": "tcp,udp", "outboundTag": "__nadkop:zapret"}
-					if spec != "*" {
-						rule["port"] = spec
-					}
-					routingRules = append(routingRules, rule)
+					appendTrailing("tcp,udp", spec)
 				}
 			} else {
 				emitTrailing("tcp", false, trailingTCPPorts)
@@ -549,26 +561,18 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 				emitTrailing("udp", trailingAllUDP, trailingUDPPorts)
 			}
 		}
-		routing["rules"] = routingRules
 	}
-	var health []byte
-	if len(monitor.Groups) > 0 {
-		routing["balancers"] = balancers
-		config["api"] = map[string]any{"tag": "__nadkop:api", "listen": monitor.API, "services": []string{"RoutingService"}}
-		health, _ = json.Marshal(monitor)
+
+	plan.routingMode = "AsIs"
+	if plan.hasIPRules {
+		plan.routingMode = "IPOnDemand"
 	}
-	x, err := json.MarshalIndent(config, "", "  ")
-	if err != nil {
-		return Artifacts{}, err
-	}
-	hosts = uniqueStrings(hosts)
-	zapretIPs = uniqueStrings(zapretIPs)
-	sort.Strings(hosts)
-	sort.Strings(zapretIPs)
-	hostText := ""
-	if len(hosts) > 0 {
-		hostText = strings.Join(hosts, "\n") + "\n"
-	}
+
+	plan.hosts = uniqueStrings(plan.hosts)
+	plan.zapretIPs = uniqueStrings(plan.zapretIPs)
+	sort.Strings(plan.hosts)
+	sort.Strings(plan.zapretIPs)
+
 	// In nfqws, first matching profile wins. Emit in exact order:
 	// 1) L7 profiles (domainless + pure-L4), 2) hostlist-scoped domain-bearing
 	// L7 profiles, 3) --hostlist, 4) --ipset, 5) L4-only profiles.
@@ -587,26 +591,211 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 	for _, prof := range scopedL7Profiles {
 		appendProfile(prof)
 	}
-	if len(hosts) > 0 {
+	if len(plan.hosts) > 0 {
 		prof := append([]string{"--hostlist=/var/run/nadkop/current/zapret-hosts.txt"}, c.ZapretArgs...)
 		appendProfile(prof)
 	}
-	if len(zapretIPs) > 0 {
+	if len(plan.zapretIPs) > 0 {
 		prof := append([]string{"--ipset=/var/run/nadkop/current/zapret-ips.txt"}, c.ZapretArgs...)
 		appendProfile(prof)
 	}
 	for _, prof := range l4Profiles {
 		appendProfile(prof)
 	}
-	ipText := ""
-	if len(zapretIPs) > 0 {
-		ipText = strings.Join(zapretIPs, "\n") + "\n"
+	plan.nfqwsArgs = args
+	plan.hasLegacyZapret = len(plan.hosts)+len(plan.zapretIPs) > 0
+	plan.zapretEnabled = profileCount > 0
+	return plan, nil
+}
+
+func ruleMatchesBestEffort(r Rule, expand, expandList func(string) ([]string, []string, error)) (domains, ips []string) {
+	r = r.Active()
+	for _, d := range r.Domains {
+		domains = append(domains, "domain:"+d)
 	}
-	z, _ := json.MarshalIndent(args, "", "  ")
-	hasLegacyZapret := len(hosts)+len(zapretIPs) > 0
-	zapret := profileCount > 0
-	nft, input := networkNFTWithPlan(c, zapretNFTPlan{enabled: zapret, hasLegacy: hasLegacyZapret, profilePorts: profilePorts})
-	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, HasIPRules: hasIPRules, HasDomainRules: hasDomainRules, HasProxyOrBlockDomainRules: hasProxyOrBlockDomainRules, IPOnDemandRisk: ipOnDemandRisk, AutoUpdate: c.Updates.Auto, UpdateCheckHours: c.Updates.IntervalHours, GeoAutoUpdate: c.Geodata.AutoUpdate, GeoUpdateHours: c.Geodata.IntervalHours, RuleListsAutoUpdate: HasAutoUpdateRuleLists(c)})
+	ips = append(ips, r.IPs...)
+	for _, set := range r.Sets {
+		if d, ip, err := expand(set); err == nil {
+			domains = append(domains, d...)
+			ips = append(ips, ip...)
+		}
+	}
+	for _, name := range r.Lists {
+		if expandList == nil {
+			continue
+		}
+		if d, ip, err := expandList(name); err == nil {
+			domains = append(domains, d...)
+			ips = append(ips, ip...)
+		}
+	}
+	return uniqueStrings(domains), uniqueStrings(ips)
+}
+
+func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artifacts, error) {
+	c = c.Active()
+	if c.Default == "" {
+		c.Default = "direct"
+	}
+	if c.SOCKSPort == 0 {
+		c.SOCKSPort = 1080
+	}
+	if err := c.normalizeNetwork(); err != nil {
+		return Artifacts{}, err
+	}
+	hasZapret := false
+	for _, r := range c.Rules {
+		hasZapret = hasZapret || r.Action == "zapret"
+	}
+	nodes = resolveFinalMaskNodes(nodes)
+
+	references := map[string]string{}
+	aliases := map[string]string{}
+	for _, n := range nodes {
+		if _, _, separator := serverDetails(n); separator {
+			continue
+		}
+		if n.serverID != "" {
+			references[n.serverID] = n.Tag
+		}
+		for _, alias := range n.serverAliases {
+			if previous, ok := aliases[alias]; ok && previous != n.Tag {
+				aliases[alias] = ""
+			} else if !ok {
+				aliases[alias] = n.Tag
+			}
+		}
+	}
+	tags := map[string]bool{"direct": true, "block": true}
+	out := []any{map[string]any{"tag": c.Default, "protocol": map[string]string{"direct": "freedom", "block": "blackhole"}[c.Default]}}
+	other := "block"
+	if c.Default == "block" {
+		other = "direct"
+	}
+	out = append(out, map[string]any{"tag": other, "protocol": map[string]string{"direct": "freedom", "block": "blackhole"}[other]})
+	if hasZapret {
+		for _, raw := range out {
+			ob := raw.(map[string]any)
+			if ob["protocol"] == "freedom" {
+				ob["streamSettings"] = map[string]any{"sockopt": map[string]any{"mark": BypassZapretMark}}
+			}
+		}
+		out = append(out, map[string]any{"tag": "__nadkop:zapret", "protocol": "freedom", "streamSettings": map[string]any{"sockopt": map[string]any{"mark": ZapretMark}}})
+		tags["__nadkop:zapret"] = true
+	}
+	for _, n := range nodes {
+		if _, _, separator := serverDetails(n); separator {
+			continue
+		}
+		if tags[n.Tag] {
+			return Artifacts{}, fmt.Errorf("duplicate outbound tag")
+		}
+		tags[n.Tag] = true
+		n.Location = nil // Subscription display metadata is not an Xray outbound option.
+		if hasZapret || c.Transparent.Enabled {
+			var err error
+			mark := uint32(0)
+			if hasZapret {
+				mark = BypassZapretMark
+			}
+			n, err = markOutbound(n, mark)
+			if err != nil {
+				return Artifacts{}, err
+			}
+		}
+		out = append(out, n)
+	}
+
+	plan, err := compileRoutingPlan(c, geoPath, listsPath, func(r Rule, ruleIndex int) (string, string, string, error) {
+		key, target, nodeRef := "outboundTag", r.Action, r.NodeRef
+		if r.Action == "proxy" && len(r.NodeRefs) > 1 {
+			key, target = "balancerTag", fmt.Sprintf("__nadkop:rule-%d", ruleIndex)
+		} else if r.Action == "proxy" {
+			target = r.Node
+			if r.NodeRef != "" {
+				var found bool
+				target, found = references[r.NodeRef]
+				if !found {
+					return "", "", "", fmt.Errorf("selected server is missing from the subscription; its reference is retained")
+				}
+			} else if !tags[target] && aliases[target] != "" {
+				target = aliases[target]
+			}
+		} else if r.Action == "zapret" {
+			target = "__nadkop:zapret"
+		}
+		if key == "outboundTag" && !tags[target] {
+			return "", "", "", fmt.Errorf("unknown node %q", target)
+		}
+		return key, target, nodeRef, nil
+	}, false)
+	if err != nil {
+		return Artifacts{}, err
+	}
+
+	// Populate monitor members from resolved references.
+	for i := range plan.monitor.Groups {
+		var ruleIdx int
+		if _, err := fmt.Sscanf(plan.monitor.Groups[i].Tag, "__nadkop:rule-%d", &ruleIdx); err == nil && ruleIdx >= 0 && ruleIdx < len(c.Rules) {
+			for _, ref := range c.Rules[ruleIdx].NodeRefs {
+				plan.monitor.Groups[i].Members = append(plan.monitor.Groups[i].Members, HealthMember{ID: ref, Tag: references[ref]})
+			}
+		}
+	}
+
+	rules := []any{}
+	inbounds := []any{map[string]any{"tag": "socks", "listen": "127.0.0.1", "port": c.SOCKSPort, "protocol": "socks", "settings": map[string]any{"auth": "noauth", "udp": true}, "sniffing": map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true}}}
+	monitor := plan.monitor
+	monitor.API = fmt.Sprintf("127.0.0.1:%d", HealthAPIPort)
+	monitor.SOCKS = fmt.Sprintf("127.0.0.1:%d", HealthSOCKSPort)
+	if len(plan.probeRefs) > 0 {
+		var token [16]byte
+		if _, err := rand.Read(token[:]); err != nil {
+			return Artifacts{}, fmt.Errorf("cannot create monitoring credentials")
+		}
+		monitor.Password = hex.EncodeToString(token[:])
+		out = append(out, map[string]any{"tag": "__nadkop:block", "protocol": "blackhole"})
+		accounts := []any{}
+		for _, ref := range plan.probeRefs {
+			accounts = append(accounts, map[string]any{"user": ref, "pass": monitor.Password})
+			if tag := references[ref]; tag != "" {
+				rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{"__nadkop:probe"}, "user": []string{ref}, "outboundTag": tag})
+			}
+		}
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{"__nadkop:probe"}, "outboundTag": "block"})
+		inbounds = append(inbounds, map[string]any{"tag": "__nadkop:probe", "listen": "127.0.0.1", "port": HealthSOCKSPort, "protocol": "socks", "settings": map[string]any{"auth": "password", "accounts": accounts, "udp": false}})
+	}
+	rules = append(rules, plan.rules...)
+
+	routing := map[string]any{"domainStrategy": plan.routingMode, "rules": rules}
+	config := map[string]any{"log": map[string]string{"loglevel": "warning"}, "inbounds": inbounds, "outbounds": out, "routing": routing}
+	addTransparent(config, c)
+	if len(plan.trailingRules) > 0 {
+		routingRules := routing["rules"].([]any)
+		routingRules = append(routingRules, plan.trailingRules...)
+		routing["rules"] = routingRules
+	}
+	var health []byte
+	if len(monitor.Groups) > 0 {
+		routing["balancers"] = plan.balancers
+		config["api"] = map[string]any{"tag": "__nadkop:api", "listen": monitor.API, "services": []string{"RoutingService"}}
+		health, _ = json.Marshal(monitor)
+	}
+	x, err := json.MarshalIndent(config, "", "  ")
+	if err != nil {
+		return Artifacts{}, err
+	}
+	hostText := ""
+	if len(plan.hosts) > 0 {
+		hostText = strings.Join(plan.hosts, "\n") + "\n"
+	}
+	ipText := ""
+	if len(plan.zapretIPs) > 0 {
+		ipText = strings.Join(plan.zapretIPs, "\n") + "\n"
+	}
+	z, _ := json.MarshalIndent(plan.nfqwsArgs, "", "  ")
+	nft, input := networkNFTWithPlan(c, zapretNFTPlan{enabled: plan.zapretEnabled, hasLegacy: plan.hasLegacyZapret, profilePorts: plan.profilePorts})
+	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: plan.zapretEnabled, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, HasIPRules: plan.hasIPRules, HasDomainRules: plan.hasDomainRules, HasProxyOrBlockDomainRules: plan.hasProxyOrBlockDomainRules, IPOnDemandRisk: plan.ipOnDemandRisk, AutoUpdate: c.Updates.Auto, UpdateCheckHours: c.Updates.IntervalHours, GeoAutoUpdate: c.Geodata.AutoUpdate, GeoUpdateHours: c.Geodata.IntervalHours, RuleListsAutoUpdate: HasAutoUpdateRuleLists(c)})
 	if err != nil {
 		return Artifacts{}, err
 	}

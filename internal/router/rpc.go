@@ -33,6 +33,7 @@ var signature = map[string]any{
 	"import":    map[string]any{"content": ""},
 	"addsource": map[string]any{"content": "", "revision": "", "options": map[string]any{}},
 	"check":     map[string]any{}, "validate": map[string]any{"config": map[string]any{}, "mode": ""}, "nodes": map[string]any{},
+	"trace":      map[string]any{"target": "", "network": "", "port": 0, "protocol": "", "config": map[string]any{}},
 	"probe":      map[string]any{"refs": []any{}, "mode": "", "url": ""},
 	"check_exit": map[string]any{"refs": []any{}, "mode": "", "url": ""},
 	"test_dns":   map[string]any{"url": "", "upstream": "", "ipv6": false},
@@ -48,6 +49,10 @@ type request struct {
 	Query     string            `json:"query"`
 	Offset    int               `json:"offset"`
 	Limit     int               `json:"limit"`
+	Target    string            `json:"target"`
+	Network   string            `json:"network"`
+	Port      int               `json:"port"`
+	Protocol  string            `json:"protocol"`
 	Refs      []string          `json:"refs"`
 	Mode      string            `json:"mode"`
 	URL       string            `json:"url"`
@@ -279,6 +284,37 @@ func (b backend) call(ctx context.Context, method string, r request) (any, error
 			result["shadowing"] = shadowing
 		}
 		return result, nil
+	case "trace":
+		var c core.Config
+		var err error
+		trimmed := bytes.TrimSpace(r.Config)
+		isEmptyObject := len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && len(bytes.TrimSpace(trimmed[1:len(trimmed)-1])) == 0
+		source := "saved"
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !isEmptyObject {
+			c, err = core.ReadConfig(bytes.NewReader(trimmed))
+			source = "draft"
+		} else {
+			var raw []byte
+			raw, err = core.ReadPrivateState(b.config)
+			if err != nil {
+				return nil, errors.New("Cannot read configuration")
+			}
+			c, err = core.ReadConfig(bytes.NewReader(raw))
+		}
+		if err != nil {
+			return nil, err
+		}
+		summaries, _ := core.ServerSummaries(filepath.Join(filepath.Dir(b.config), "servers.json"))
+		res, err := core.TraceWithAssets(c, nil, summaries, b.geoRoot(), b.listsRoot(), core.TraceRequest{
+			Target:   r.Target,
+			Network:  r.Network,
+			Port:     r.Port,
+			Protocol: r.Protocol,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"source": source, "result": res}, nil
 	case "save":
 		unlock, err := b.lock()
 		if err != nil {
@@ -673,7 +709,11 @@ func (b backend) statusWith(ctx context.Context, run commandRunner, queuePath st
 	plan, planErr := readRuntime(filepath.Join(b.runtime, "current"))
 	zapretRequired := (planErr == nil && plan.Zapret) || zapretErr == nil && zapretInfo.Size() > 0 || ipsetErr == nil && ipsetInfo.Size() > 0
 	checks := b.runtimeChecks(ctx, run, running, zapretRequired, updated != 0, queuePath)
-	return map[string]any{"instances": running, "enabled": enabledErr == nil, "devices": devices, "generatedAt": updated, "queueAvailable": queueErr == nil, "zapretRequired": zapretRequired, "runtimeChecks": checks}
+	resp := map[string]any{"instances": running, "enabled": enabledErr == nil, "devices": devices, "generatedAt": updated, "queueAvailable": queueErr == nil, "zapretRequired": zapretRequired, "runtimeChecks": checks}
+	if counters := readNFTCounters(ctx, run); len(counters) > 0 {
+		resp["counters"] = counters
+	}
+	return resp
 }
 
 // encodeSavedJSON checks the bytes atomicWrite will publish, including newline,

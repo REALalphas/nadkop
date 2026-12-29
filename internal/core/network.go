@@ -435,11 +435,13 @@ func networkNFTWithPlan(c Config, plan zapretNFTPlan) (string, string) {
 		}
 		// DNS precedes the local-address bypass: clients may use any resolver,
 		// including the router. DHCP, SSH, LuCI, local services and multicast stay local.
-		fmt.Fprintf(&rules, "  meta l4proto { tcp, udp } th dport 53 tproxy to :%d meta mark set meta mark | 0x10000 accept\n", t.DNSPort)
+		fmt.Fprintf(&rules, "  meta l4proto { tcp, udp } th dport 53 tproxy to :%d meta mark set meta mark | 0x10000 counter accept comment \"nadkop:dns_intercept\"\n", t.DNSPort)
 		rules.WriteString("  fib daddr type local return\n")
-		fmt.Fprintf(&rules, "  ip daddr %s meta l4proto { tcp, udp } tproxy ip to :%d meta mark set meta mark | 0x10000 accept\n", fakeDNSPoolV4, t.Port)
+		fmt.Fprintf(&rules, "  ip daddr %s meta l4proto tcp tproxy ip to :%d meta mark set meta mark | 0x10000 counter accept comment \"nadkop:tproxy_tcp\"\n", fakeDNSPoolV4, t.Port)
+		fmt.Fprintf(&rules, "  ip daddr %s meta l4proto udp tproxy ip to :%d meta mark set meta mark | 0x10000 counter accept comment \"nadkop:tproxy_udp\"\n", fakeDNSPoolV4, t.Port)
 		if t.IPv6 {
-			fmt.Fprintf(&rules, "  ip6 daddr %s meta l4proto { tcp, udp } tproxy ip6 to :%d meta mark set meta mark | 0x10000 accept\n", fakeDNSPoolV6, t.Port)
+			fmt.Fprintf(&rules, "  ip6 daddr %s meta l4proto tcp tproxy ip6 to :%d meta mark set meta mark | 0x10000 counter accept comment \"nadkop:tproxy_tcp\"\n", fakeDNSPoolV6, t.Port)
+			fmt.Fprintf(&rules, "  ip6 daddr %s meta l4proto udp tproxy ip6 to :%d meta mark set meta mark | 0x10000 counter accept comment \"nadkop:tproxy_udp\"\n", fakeDNSPoolV6, t.Port)
 		}
 		fmt.Fprintf(&rules, "  ip daddr %s return\n", privateNetsV4)
 		if t.IPv6 {
@@ -454,13 +456,14 @@ func networkNFTWithPlan(c Config, plan zapretNFTPlan) (string, string) {
 		if t.KillSwitchEnabled() {
 			// Return external DoT/DoQ so forward_guard rejects it cleanly on
 			// both OpenWrt 24.10 (6.6) and 25.12 (6.12) without prerouting reject.
-			rules.WriteString("  meta l4proto { tcp, udp } th dport 853 return\n")
+			rules.WriteString("  meta l4proto { tcp, udp } th dport 853 counter return comment \"nadkop:dot_return\"\n")
 		}
-		fmt.Fprintf(&rules, "  meta l4proto { tcp, udp } tproxy to :%d meta mark set meta mark | 0x10000 accept\n }\n", t.Port)
+		fmt.Fprintf(&rules, "  meta l4proto tcp tproxy to :%d meta mark set meta mark | 0x10000 counter accept comment \"nadkop:tproxy_tcp\"\n", t.Port)
+		fmt.Fprintf(&rules, "  meta l4proto udp tproxy to :%d meta mark set meta mark | 0x10000 counter accept comment \"nadkop:tproxy_udp\"\n }\n", t.Port)
 		fmt.Fprintf(&rules, " chain input_guard {\n  type filter hook input priority -10; policy accept;\n  iifname != \"lo\" meta l4proto { tcp, udp } th dport { %d, %d } meta mark & 0x10000 == 0 drop\n }\n", t.Port, t.DNSPort)
 		if t.KillSwitchEnabled() {
-			rules.WriteString(" chain forward_guard {\n  type filter hook forward priority -10; policy accept;\n  meta mark & 0x10000 == 0x10000 drop\n")
-			fmt.Fprintf(&rules, "  iifname %s ip daddr %s drop\n  iifname %s ip6 daddr %s drop\n", interfaces, fakeDNSPoolV4, interfaces, fakeDNSPoolV6)
+			rules.WriteString(" chain forward_guard {\n  type filter hook forward priority -10; policy accept;\n  meta mark & 0x10000 == 0x10000 counter drop comment \"nadkop:forward_guard\"\n")
+			fmt.Fprintf(&rules, "  iifname %s ip daddr %s counter drop comment \"nadkop:forward_guard\"\n  iifname %s ip6 daddr %s counter drop comment \"nadkop:forward_guard\"\n", interfaces, fakeDNSPoolV4, interfaces, fakeDNSPoolV6)
 			fmt.Fprintf(&rules, "  ip daddr %s return\n  ip6 daddr %s return\n", privateNetsV4, privateNetsV6)
 			if len(bypassV4) > 0 {
 				rules.WriteString("  ip daddr @bypass_v4 return\n")
@@ -468,7 +471,7 @@ func networkNFTWithPlan(c Config, plan zapretNFTPlan) (string, string) {
 			if len(bypassV6) > 0 {
 				rules.WriteString("  ip6 daddr @bypass_v6 return\n")
 			}
-			fmt.Fprintf(&rules, "  iifname %s meta l4proto tcp th dport 853 reject with tcp reset\n  iifname %s meta l4proto udp th dport 853 reject\n }\n", interfaces, interfaces)
+			fmt.Fprintf(&rules, "  iifname %s meta l4proto tcp th dport 853 counter reject with tcp reset comment \"nadkop:dot_reject\"\n  iifname %s meta l4proto udp th dport 853 counter reject comment \"nadkop:dot_reject\"\n }\n", interfaces, interfaces)
 		}
 		// A base-chain accept would still meet fw4's later input reject. This
 		// narrow exception is inserted into fw4 and restored by its include.
@@ -492,7 +495,7 @@ func networkNFTWithPlan(c Config, plan zapretNFTPlan) (string, string) {
 		const zapretCTOriginalPacketsCap = "1-10"
 		emitQueueRule := func(markMatch, spec, protocol string) {
 			if match, err := portFilter(spec, protocol); err == nil {
-				fmt.Fprintf(&rules, "  oifname %q %s %s ct original packets %s queue num 200 bypass\n", c.WANInterface, markMatch, match, zapretCTOriginalPacketsCap)
+				fmt.Fprintf(&rules, "  oifname %q %s %s ct original packets %s counter queue num 200 bypass comment \"nadkop:nfqws_queue\"\n", c.WANInterface, markMatch, match, zapretCTOriginalPacketsCap)
 			}
 		}
 		for _, protocol := range []string{"tcp", "udp"} {

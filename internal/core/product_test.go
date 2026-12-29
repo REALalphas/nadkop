@@ -164,10 +164,14 @@ func TestProductTransparentDNSAndFirewallContract(t *testing.T) {
 			fake := strings.Index(nft, "ip daddr 198.18.0.0/15")
 			bypass := strings.Index(nft, "ip daddr { 0.0.0.0/8")
 			custom := strings.Index(nft, "ip daddr @bypass_v4 return")
-			dotReturn := strings.Index(nft, "meta l4proto { tcp, udp } th dport 853 return")
-			catchAll := strings.Index(nft, "meta l4proto { tcp, udp } tproxy to :12345")
-			if setV4 < 0 || dns < 0 || local < dns || fake < local || bypass < fake || custom < bypass || dotReturn < custom || catchAll < dotReturn {
+			dotReturn := strings.Index(nft, `meta l4proto { tcp, udp } th dport 853 counter return comment "nadkop:dot_return"`)
+			catchAllTCP := strings.Index(nft, `meta l4proto tcp tproxy to :12345 meta mark set meta mark | 0x10000 counter accept comment "nadkop:tproxy_tcp"`)
+			catchAllUDP := strings.Index(nft, `meta l4proto udp tproxy to :12345 meta mark set meta mark | 0x10000 counter accept comment "nadkop:tproxy_udp"`)
+			if setV4 < 0 || dns < 0 || local < dns || fake < local || bypass < fake || custom < bypass || dotReturn < custom || catchAllTCP < dotReturn || catchAllUDP < catchAllTCP {
 				t.Fatal("DNS/FakeDNS/bypass/DoT order", nft)
+			}
+			if !strings.Contains(nft, `th dport 53 tproxy to :1053 meta mark set meta mark | 0x10000 counter accept comment "nadkop:dns_intercept"`) {
+				t.Fatalf("missing dns_intercept counter/comment:\n%s", nft)
 			}
 			if strings.Contains(nft, "set bypass_v6") || strings.Contains(nft, "@bypass_v6") {
 				t.Fatalf("empty bypass_v6 set should be omitted:\n%s", nft)
@@ -181,11 +185,11 @@ func TestProductTransparentDNSAndFirewallContract(t *testing.T) {
 			for _, want := range []string{
 				"chain forward_guard {",
 				"type filter hook forward priority -10; policy accept;",
-				"meta mark & 0x10000 == 0x10000 drop",
-				`iifname { "br-lan", "guest" } ip daddr 198.18.0.0/15 drop`,
-				`iifname { "br-lan", "guest" } ip6 daddr fc00::/18 drop`,
-				`iifname { "br-lan", "guest" } meta l4proto tcp th dport 853 reject with tcp reset`,
-				`iifname { "br-lan", "guest" } meta l4proto udp th dport 853 reject`,
+				`meta mark & 0x10000 == 0x10000 counter drop comment "nadkop:forward_guard"`,
+				`iifname { "br-lan", "guest" } ip daddr 198.18.0.0/15 counter drop comment "nadkop:forward_guard"`,
+				`iifname { "br-lan", "guest" } ip6 daddr fc00::/18 counter drop comment "nadkop:forward_guard"`,
+				`iifname { "br-lan", "guest" } meta l4proto tcp th dport 853 counter reject with tcp reset comment "nadkop:dot_reject"`,
+				`iifname { "br-lan", "guest" } meta l4proto udp th dport 853 counter reject comment "nadkop:dot_reject"`,
 			} {
 				if !strings.Contains(nft, want) {
 					t.Fatalf("missing kill-switch rule %q in:\n%s", want, nft)
@@ -193,12 +197,12 @@ func TestProductTransparentDNSAndFirewallContract(t *testing.T) {
 			}
 			fgStart := strings.Index(nft, "chain forward_guard {")
 			fg := nft[fgStart:]
-			fgFake6 := strings.Index(fg, "ip6 daddr fc00::/18 drop")
+			fgFake6 := strings.Index(fg, "ip6 daddr fc00::/18 counter drop")
 			fgPriv4 := strings.Index(fg, "ip daddr { 0.0.0.0/8")
 			fgPriv6 := strings.Index(fg, "ip6 daddr { ::/128")
 			fgBypass4 := strings.Index(fg, "ip daddr @bypass_v4 return")
-			fgRejectTCP := strings.Index(fg, "meta l4proto tcp th dport 853 reject with tcp reset")
-			fgRejectUDP := strings.Index(fg, "meta l4proto udp th dport 853 reject")
+			fgRejectTCP := strings.Index(fg, "meta l4proto tcp th dport 853 counter reject with tcp reset")
+			fgRejectUDP := strings.Index(fg, "meta l4proto udp th dport 853 counter reject")
 			if fgFake6 < 0 || fgPriv4 < fgFake6 || fgPriv6 < fgPriv4 || fgBypass4 < fgPriv6 || fgRejectTCP < fgBypass4 || fgRejectUDP < fgRejectTCP {
 				t.Fatalf("forward_guard ordering wrong:\n%s", fg)
 			}
@@ -329,9 +333,9 @@ func TestProductBypassSetsAndDoTHardening(t *testing.T) {
 			ipv6:       true,
 			killSwitch: true,
 			want: []string{
-				"meta l4proto { tcp, udp } th dport 853 return",
-				`iifname { "br-lan" } meta l4proto tcp th dport 853 reject with tcp reset`,
-				`iifname { "br-lan" } meta l4proto udp th dport 853 reject`,
+				`meta l4proto { tcp, udp } th dport 853 counter return comment "nadkop:dot_return"`,
+				`iifname { "br-lan" } meta l4proto tcp th dport 853 counter reject with tcp reset comment "nadkop:dot_reject"`,
+				`iifname { "br-lan" } meta l4proto udp th dport 853 counter reject comment "nadkop:dot_reject"`,
 			},
 			absent: []string{"set bypass_v4", "set bypass_v6", "@bypass_v4", "@bypass_v6"},
 		},
@@ -530,7 +534,7 @@ func TestProductPortFilterFollowsStrategy(t *testing.T) {
 		want, absent string
 	}{
 		{[]string{"--filter-tcp=8080,8443-8445", "--dpi-desync=fake"}, "tcp dport { 8080, 8443-8445 }", "udp dport"},
-		{[]string{"--filter-udp=*", "--dpi-desync=fake"}, "meta l4proto udp ct original packets 1-10 queue", "tcp dport"},
+		{[]string{"--filter-udp=*", "--dpi-desync=fake"}, "meta l4proto udp ct original packets 1-10 counter queue", "tcp dport"},
 		{[]string{"--filter-tcp=~443", "--dpi-desync=fake"}, "tcp dport != { 443 }", "udp dport"},
 		{[]string{"--dpi-desync=fake"}, "udp dport { 443 }", "never-present"},
 	} {
