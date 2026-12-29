@@ -158,13 +158,22 @@ func TestProductTransparentDNSAndFirewallContract(t *testing.T) {
 				t.Fatal("wrong fake pools")
 			}
 			nft := string(a.NFT)
+			setV4 := strings.Index(nft, "set bypass_v4 {")
 			dns := strings.Index(nft, "th dport 53 tproxy")
 			local := strings.Index(nft, "fib daddr type local return")
 			fake := strings.Index(nft, "ip daddr 198.18.0.0/15")
 			bypass := strings.Index(nft, "ip daddr { 0.0.0.0/8")
-			custom := strings.Index(nft, "ip daddr 203.0.113.0/24 return")
-			if dns < 0 || local < dns || fake < local || bypass < fake || custom < bypass {
-				t.Fatal("DNS/FakeDNS bypass order", nft)
+			custom := strings.Index(nft, "ip daddr @bypass_v4 return")
+			dotReturn := strings.Index(nft, "meta l4proto { tcp, udp } th dport 853 return")
+			catchAll := strings.Index(nft, "meta l4proto { tcp, udp } tproxy to :12345")
+			if setV4 < 0 || dns < 0 || local < dns || fake < local || bypass < fake || custom < bypass || dotReturn < custom || catchAll < dotReturn {
+				t.Fatal("DNS/FakeDNS/bypass/DoT order", nft)
+			}
+			if strings.Contains(nft, "set bypass_v6") || strings.Contains(nft, "@bypass_v6") {
+				t.Fatalf("empty bypass_v6 set should be omitted:\n%s", nft)
+			}
+			if !strings.Contains(nft, "elements = { 203.0.113.0/24 }") {
+				t.Fatalf("bypass_v4 set missing element:\n%s", nft)
 			}
 			if !strings.Contains(nft, `iifname != { "br-lan", "guest" } return`) || !strings.Contains(nft, "input_guard") || strings.Contains(nft, "hook output") {
 				t.Fatal("LAN isolation violated", nft)
@@ -175,10 +184,27 @@ func TestProductTransparentDNSAndFirewallContract(t *testing.T) {
 				"meta mark & 0x10000 == 0x10000 drop",
 				`iifname { "br-lan", "guest" } ip daddr 198.18.0.0/15 drop`,
 				`iifname { "br-lan", "guest" } ip6 daddr fc00::/18 drop`,
+				`iifname { "br-lan", "guest" } meta l4proto tcp th dport 853 reject with tcp reset`,
+				`iifname { "br-lan", "guest" } meta l4proto udp th dport 853 reject`,
 			} {
 				if !strings.Contains(nft, want) {
 					t.Fatalf("missing kill-switch rule %q in:\n%s", want, nft)
 				}
+			}
+			fgStart := strings.Index(nft, "chain forward_guard {")
+			fg := nft[fgStart:]
+			fgFake6 := strings.Index(fg, "ip6 daddr fc00::/18 drop")
+			fgPriv4 := strings.Index(fg, "ip daddr { 0.0.0.0/8")
+			fgPriv6 := strings.Index(fg, "ip6 daddr { ::/128")
+			fgBypass4 := strings.Index(fg, "ip daddr @bypass_v4 return")
+			fgRejectTCP := strings.Index(fg, "meta l4proto tcp th dport 853 reject with tcp reset")
+			fgRejectUDP := strings.Index(fg, "meta l4proto udp th dport 853 reject")
+			if fgFake6 < 0 || fgPriv4 < fgFake6 || fgPriv6 < fgPriv4 || fgBypass4 < fgPriv6 || fgRejectTCP < fgBypass4 || fgRejectUDP < fgRejectTCP {
+				t.Fatalf("forward_guard ordering wrong:\n%s", fg)
+			}
+			pre := nft[:strings.Index(nft, "chain input_guard {")]
+			if strings.Contains(pre, "reject") {
+				t.Fatalf("reject must not be used in prerouting:\n%s", pre)
 			}
 			foundDNSBlock := false
 			for _, raw := range x["outbounds"].([]any) {
@@ -260,8 +286,8 @@ func TestProductTransparentDNSAndFirewallContract(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(string(a.NFT), "forward_guard") {
-			t.Fatalf("forward_guard emitted when killSwitch=false:\n%s", a.NFT)
+		if strings.Contains(string(a.NFT), "forward_guard") || strings.Contains(string(a.NFT), "th dport 853") {
+			t.Fatalf("forward_guard or 853 guard emitted when killSwitch=false:\n%s", a.NFT)
 		}
 		var x struct {
 			Outbounds []map[string]any `json:"outbounds"`
@@ -285,6 +311,215 @@ func TestProductTransparentDNSAndFirewallContract(t *testing.T) {
 		last := x.Routing.Rules[len(x.Routing.Rules)-1]
 		if last.OutboundTag == "block" {
 			t.Fatalf("trailing FakeDNS block rule emitted when killSwitch=false: %+v", last)
+		}
+	})
+}
+
+func TestProductBypassSetsAndDoTHardening(t *testing.T) {
+	cases := []struct {
+		name       string
+		bypass     []string
+		ipv6       bool
+		killSwitch bool
+		want       []string
+		absent     []string
+	}{
+		{
+			name:       "empty-bypass-omits-both-sets",
+			ipv6:       true,
+			killSwitch: true,
+			want: []string{
+				"meta l4proto { tcp, udp } th dport 853 return",
+				`iifname { "br-lan" } meta l4proto tcp th dport 853 reject with tcp reset`,
+				`iifname { "br-lan" } meta l4proto udp th dport 853 reject`,
+			},
+			absent: []string{"set bypass_v4", "set bypass_v6", "@bypass_v4", "@bypass_v6"},
+		},
+		{
+			name:       "v4-only-bypass",
+			bypass:     []string{"1.1.1.1", "203.0.113.5/24"},
+			ipv6:       false,
+			killSwitch: true,
+			want: []string{
+				"set bypass_v4 {",
+				"flags interval",
+				"auto-merge",
+				"elements = { 1.1.1.1, 203.0.113.0/24 }",
+				"ip daddr @bypass_v4 return",
+			},
+			absent: []string{"set bypass_v6", "@bypass_v6"},
+		},
+		{
+			name:       "v6-only-bypass",
+			bypass:     []string{"2001:db8::1/64"},
+			ipv6:       true,
+			killSwitch: true,
+			want: []string{
+				"set bypass_v6 {",
+				"type ipv6_addr",
+				"elements = { 2001:db8::/64 }",
+				"ip6 daddr @bypass_v6 return",
+			},
+			absent: []string{"set bypass_v4", "@bypass_v4"},
+		},
+		{
+			name:       "dual-stack-bypass-killswitch-off",
+			bypass:     []string{"9.9.9.9", "2620:fe::fe"},
+			ipv6:       true,
+			killSwitch: false,
+			want: []string{
+				"set bypass_v4 {",
+				"set bypass_v6 {",
+				"elements = { 9.9.9.9 }",
+				"elements = { 2620:fe::fe }",
+				"ip daddr @bypass_v4 return",
+				"ip6 daddr @bypass_v6 return",
+			},
+			absent: []string{"forward_guard", "th dport 853"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ks := tc.killSwitch
+			c := productConfig(t, map[string]any{
+				"transparent": map[string]any{
+					"enabled":    true,
+					"interfaces": []string{"br-lan"},
+					"ipv6":       tc.ipv6,
+					"killSwitch": ks,
+					"bypass":     tc.bypass,
+				},
+			})
+			a, err := Compile(c, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			nft := string(a.NFT)
+			for _, want := range tc.want {
+				if !strings.Contains(nft, want) {
+					t.Fatalf("missing %q in:\n%s", want, nft)
+				}
+			}
+			for _, absent := range tc.absent {
+				if strings.Contains(nft, absent) {
+					t.Fatalf("unexpected %q in:\n%s", absent, nft)
+				}
+			}
+		})
+	}
+}
+
+func TestProductDNSUpstreamURL(t *testing.T) {
+	cases := []struct {
+		name  string
+		url   string
+		ipv6  bool
+		valid bool
+	}{
+		{"empty", "", false, true},
+		{"doh-v4-path", "https+local://1.1.1.1/dns-query", false, true},
+		{"doh-v4-port-path", "https+local://9.9.9.9:8443/dns-query", false, true},
+		{"doh-v4-no-path", "https+local://1.1.1.1", false, true},
+		{"dot-v4", "tls+local://1.1.1.1:853", false, true},
+		{"dot-v4-default-port", "tls+local://9.9.9.9", false, true},
+		{"doh-v6", "https+local://[2606:4700:4700::1111]:443/dns-query", true, true},
+		{"dot-v6", "tls+local://[2620:fe::fe]:853", true, true},
+		{"doh-loopback", "https+local://127.0.0.1:5053/dns-query", false, true},
+		{"doh-v6-disabled", "https+local://[2606:4700:4700::1111]/dns-query", false, false},
+		{"dot-v6-disabled", "tls+local://[2620:fe::fe]:853", false, false},
+		{"hostname-doh", "https+local://dns.google/dns-query", false, false},
+		{"hostname-dot", "tls+local://one.one.one.one:853", false, false},
+		{"plain-https", "https://1.1.1.1/dns-query", false, false},
+		{"plain-tls", "tls://1.1.1.1:853", false, false},
+		{"fakedns-v4", "https+local://198.18.0.1/dns-query", false, false},
+		{"fakedns-v6", "tls+local://[fc00::1]:853", true, false},
+		{"unspecified-v4", "https+local://0.0.0.0/dns-query", false, false},
+		{"multicast-v4", "tls+local://224.0.0.1:853", false, false},
+		{"zone-v6", "https+local://[fe80::1%25eth0]/dns-query", true, false},
+		{"4in6", "https+local://[::ffff:1.1.1.1]/dns-query", true, false},
+		{"dot-with-path", "tls+local://1.1.1.1:853/dns-query", false, false},
+		{"query-string", "https+local://1.1.1.1/dns-query?dns=abc", false, false},
+		{"fragment", "https+local://1.1.1.1/dns-query#frag", false, false},
+		{"userinfo", "https+local://user:pass@1.1.1.1/dns-query", false, false},
+		{"trailing-colon", "https+local://1.1.1.1:/dns-query", false, false},
+		{"port-zero", "tls+local://1.1.1.1:0", false, false},
+		{"port-overflow", "tls+local://1.1.1.1:65536", false, false},
+		{"control-char", "https+local://1.1.1.1/\r\n", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{
+				"transparent": map[string]any{
+					"enabled":        true,
+					"interfaces":     []string{"br-lan"},
+					"ipv6":           tc.ipv6,
+					"dnsUpstream":    "127.0.0.1",
+					"dnsUpstreamURL": tc.url,
+				},
+			})
+			_, err := ReadConfig(bytes.NewReader(raw))
+			if (err == nil) != tc.valid {
+				t.Fatalf("url=%q ipv6=%v valid=%v err=%v", tc.url, tc.ipv6, tc.valid, err)
+			}
+		})
+	}
+	t.Run("xray-config-uses-dnsUpstreamURL", func(t *testing.T) {
+		c := productConfig(t, map[string]any{
+			"transparent": map[string]any{
+				"enabled":        true,
+				"interfaces":     []string{"br-lan"},
+				"dnsUpstream":    "127.0.0.1",
+				"dnsUpstreamURL": "https+local://1.1.1.1/dns-query",
+			},
+			"rules": []Rule{{IPs: []string{"203.0.113.0/24"}, Action: "direct"}},
+		})
+		a, err := Compile(c, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var x struct {
+			Inbounds  []map[string]any `json:"inbounds"`
+			Outbounds []map[string]any `json:"outbounds"`
+			DNS       struct {
+				Tag     string `json:"tag"`
+				Servers []any  `json:"servers"`
+			} `json:"dns"`
+		}
+		if err := json.Unmarshal(a.Xray, &x); err != nil {
+			t.Fatal(err)
+		}
+		if len(x.DNS.Servers) != 3 {
+			t.Fatalf("unexpected dns servers: %#v", x.DNS.Servers)
+		}
+		localServer := x.DNS.Servers[0].(map[string]any)
+		if localServer["address"] != "127.0.0.1" || localServer["skipFallback"] != true || localServer["finalQuery"] != true {
+			t.Fatalf("local DNS mapping wrong: %#v", localServer)
+		}
+		if x.DNS.Servers[1] != "fakedns" || x.DNS.Servers[2] != "https+local://1.1.1.1/dns-query" {
+			t.Fatalf("encrypted DNS upstream missing/misplaced: %#v", x.DNS.Servers)
+		}
+		for _, in := range x.Inbounds {
+			if in["tag"] == "__nadkop:dns-in" && in["settings"].(map[string]any)["address"] != "127.0.0.1" {
+				t.Fatalf("dokodemo-door should keep dnsUpstream literal IP: %#v", in)
+			}
+		}
+		for _, ob := range x.Outbounds {
+			if ob["tag"] == "__nadkop:dns" {
+				s := ob["settings"].(map[string]any)
+				if s["address"] != "127.0.0.1" || s["nonIPQuery"] != "skip" {
+					t.Fatalf("dns outbound should keep dnsUpstream literal IP and nonIPQuery=skip: %#v", s)
+				}
+			}
+		}
+		var plan RuntimeSettings
+		if err := json.Unmarshal(a.Runtime, &plan); err != nil {
+			t.Fatal(err)
+		}
+		if !plan.HasIPRules {
+			t.Fatalf("expected HasIPRules=true in runtime plan: %+v", plan)
+		}
+		if note := plan.DNSUpstreamNote(); !strings.Contains(note, "fails closed") || !strings.Contains(note, "https+local://1.1.1.1/dns-query") {
+			t.Fatalf("unexpected fail-closed note: %q", note)
 		}
 	})
 }

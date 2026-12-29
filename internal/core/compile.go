@@ -462,7 +462,7 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 	hasLegacyZapret := len(hosts)+len(zapretIPs) > 0
 	zapret := profileCount > 0
 	nft, input := networkNFTWithPlan(c, zapretNFTPlan{enabled: zapret, hasLegacy: hasLegacyZapret, profilePorts: profilePorts})
-	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, IPOnDemandRisk: ipOnDemandRisk, AutoUpdate: c.Updates.Auto, UpdateCheckHours: c.Updates.IntervalHours, GeoAutoUpdate: c.Geodata.AutoUpdate, GeoUpdateHours: c.Geodata.IntervalHours})
+	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, HasIPRules: hasIPRules, IPOnDemandRisk: ipOnDemandRisk, AutoUpdate: c.Updates.Auto, UpdateCheckHours: c.Updates.IntervalHours, GeoAutoUpdate: c.Geodata.AutoUpdate, GeoUpdateHours: c.Geodata.IntervalHours})
 	if err != nil {
 		return Artifacts{}, err
 	}

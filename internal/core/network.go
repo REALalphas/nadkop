@@ -3,7 +3,9 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/netip"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -16,15 +18,28 @@ const BypassZapretMark = 0x20000000
 const RoutingTable = 100
 const RoutingPriority = 10000
 
+const (
+	fakeDNSPoolV4 = "198.18.0.0/15"
+	fakeDNSPoolV6 = "fc00::/18"
+	privateNetsV4 = "{ 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 }"
+	privateNetsV6 = "{ ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 }"
+)
+
+var (
+	fakeDNSPrefixV4 = netip.MustParsePrefix(fakeDNSPoolV4)
+	fakeDNSPrefixV6 = netip.MustParsePrefix(fakeDNSPoolV6)
+)
+
 type TransparentSettings struct {
-	Enabled     bool     `json:"enabled"`
-	Interfaces  []string `json:"interfaces,omitempty"`
-	Port        int      `json:"port,omitempty"`
-	DNSPort     int      `json:"dnsPort,omitempty"`
-	DNSUpstream string   `json:"dnsUpstream,omitempty"`
-	IPv6        bool     `json:"ipv6"`
-	KillSwitch  *bool    `json:"killSwitch,omitempty"`
-	Bypass      []string `json:"bypass,omitempty"`
+	Enabled        bool     `json:"enabled"`
+	Interfaces     []string `json:"interfaces,omitempty"`
+	Port           int      `json:"port,omitempty"`
+	DNSPort        int      `json:"dnsPort,omitempty"`
+	DNSUpstream    string   `json:"dnsUpstream,omitempty"`
+	DNSUpstreamURL string   `json:"dnsUpstreamURL,omitempty"`
+	IPv6           bool     `json:"ipv6"`
+	KillSwitch     *bool    `json:"killSwitch,omitempty"`
+	Bypass         []string `json:"bypass,omitempty"`
 }
 
 func (t TransparentSettings) KillSwitchEnabled() bool {
@@ -38,6 +53,7 @@ type RuntimeSettings struct {
 	Zapret              bool                `json:"zapret"`
 	WANInterface        string              `json:"wanInterface,omitempty"`
 	UpdateIntervalHours int                 `json:"updateIntervalHours"`
+	HasIPRules          bool                `json:"hasIPRules,omitempty"`
 	IPOnDemandRisk      *IPOnDemandRisk     `json:"ipOnDemandRisk,omitempty"`
 	AutoUpdate          bool                `json:"autoUpdate,omitempty"`
 	UpdateCheckHours    int                 `json:"updateCheckHours,omitempty"`
@@ -69,12 +85,17 @@ func (r *IPOnDemandRisk) Warning(transparent TransparentSettings) string {
 	dnsDesc := "direct system DNS"
 	remediation := "Move proxy domain rules above IP rules unless early IP precedence is intentional."
 	if transparent.Enabled {
-		upstream := transparent.DNSUpstream
-		if _, err := netip.ParseAddr(upstream); err != nil {
-			upstream = "127.0.0.1"
+		if validURL, err := validateDNSUpstreamURL(transparent.DNSUpstreamURL, transparent.IPv6); err == nil && validURL != "" {
+			dnsDesc = fmt.Sprintf("encrypted dnsUpstreamURL (%s)", validURL)
+			remediation = "Move proxy domain rules above IP rules unless early IP precedence is intentional. Note: if this DoH/DoT IP is blocked by your ISP, Xray DNS fails closed rather than silently leaking to ISP DNS."
+		} else {
+			upstream := transparent.DNSUpstream
+			if _, err := netip.ParseAddr(upstream); err != nil {
+				upstream = "127.0.0.1"
+			}
+			dnsDesc = fmt.Sprintf("direct dnsUpstream (%s)", upstream)
+			remediation = "Move proxy domain rules above IP rules, or configure dnsUpstreamURL (https+local:// or tls+local://), dnsUpstream, or router dnsmasq to use a trusted non-ISP/encrypted resolver."
 		}
-		dnsDesc = fmt.Sprintf("direct dnsUpstream (%s)", upstream)
-		remediation = "Move proxy domain rules above IP rules, or configure dnsUpstream (or router dnsmasq) to use a trusted non-ISP/encrypted resolver."
 	}
 	if r.BarrierRule > 0 {
 		return fmt.Sprintf(
@@ -94,7 +115,94 @@ func (r *IPOnDemandRisk) Warning(transparent TransparentSettings) string {
 	)
 }
 
+// DNSUpstreamNote returns a non-secret operational note about Xray's internal
+// DNS upstream: fail-closed warning when dnsUpstreamURL is configured, or a
+// non-intrusive hint when IP rules exist with default 127.0.0.1 DNS and no URL.
+func (r RuntimeSettings) DNSUpstreamNote() string {
+	if !r.Transparent.Enabled {
+		return ""
+	}
+	if r.Transparent.DNSUpstreamURL != "" {
+		validURL, err := validateDNSUpstreamURL(r.Transparent.DNSUpstreamURL, r.Transparent.IPv6)
+		if err != nil {
+			return ""
+		}
+		return fmt.Sprintf(
+			"Encrypted DNS upstream (%s) is configured: if this DoH/DoT IP is blocked by your ISP, Xray DNS fails closed rather than silently leaking to ISP DNS.",
+			validURL,
+		)
+	}
+	if r.HasIPRules && (r.Transparent.DNSUpstream == "" || r.Transparent.DNSUpstream == "127.0.0.1") {
+		return "IP rules are active (IPOnDemand) with dnsUpstream 127.0.0.1 and no dnsUpstreamURL. Consider setting an encrypted DNS upstream URL (https+local:// or tls+local://) or configuring router dnsmasq to use an encrypted resolver."
+	}
+	return ""
+}
+
 var interfacePattern = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,15}$`)
+
+func validateLiteralDNSAddr(addr netip.Addr, ipv6 bool, field string) error {
+	if addr.Zone() != "" || addr.Is4In6() || addr.IsUnspecified() || addr.IsMulticast() || (!ipv6 && addr.Is6()) {
+		return fmt.Errorf("%s must be a literal, reachable DNS server IP", field)
+	}
+	if fakeDNSPrefixV4.Contains(addr) || fakeDNSPrefixV6.Contains(addr) {
+		return fmt.Errorf("%s overlaps the FakeDNS address pool", field)
+	}
+	return nil
+}
+
+func validateDNSUpstreamURL(raw string, ipv6 bool) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 0x20 || raw[i] == 0x7f {
+			return "", fmt.Errorf("dnsUpstreamURL must not contain whitespace or control characters")
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.User != nil || u.Host == "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || u.RawFragment != "" {
+		return "", fmt.Errorf("dnsUpstreamURL must be https+local://<ip>[:port][/path] or tls+local://<ip>[:port]")
+	}
+	switch u.Scheme {
+	case "https+local":
+	case "tls+local":
+		if u.Path != "" || u.RawPath != "" {
+			return "", fmt.Errorf("tls+local dnsUpstreamURL must not include a path")
+		}
+	default:
+		return "", fmt.Errorf("dnsUpstreamURL scheme must be https+local or tls+local")
+	}
+	if !strings.HasPrefix(raw, u.Scheme+"://") {
+		return "", fmt.Errorf("dnsUpstreamURL must be https+local://<ip>[:port][/path] or tls+local://<ip>[:port]")
+	}
+	host := u.Hostname()
+	portStr := u.Port()
+	if portStr != "" {
+		if u.Host != net.JoinHostPort(host, portStr) {
+			return "", fmt.Errorf("dnsUpstreamURL has an invalid host or port")
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != portStr {
+			return "", fmt.Errorf("dnsUpstreamURL port must be 1–65535")
+		}
+	} else if u.Host != host && u.Host != "["+host+"]" {
+		return "", fmt.Errorf("dnsUpstreamURL has an invalid host")
+	}
+	if strings.Contains(host, "%") {
+		return "", fmt.Errorf("dnsUpstreamURL must not include an IPv6 zone identifier")
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return "", fmt.Errorf("dnsUpstreamURL must use a literal IP address, not a hostname")
+	}
+	if err := validateLiteralDNSAddr(addr, ipv6, "dnsUpstreamURL"); err != nil {
+		return "", err
+	}
+	if portStr == "" && u.Host != host && !addr.Is6() {
+		return "", fmt.Errorf("dnsUpstreamURL has an invalid host")
+	}
+	return u.String(), nil
+}
 
 func (c *Config) normalizeNetwork() error {
 	t := &c.Transparent
@@ -128,11 +236,18 @@ func (c *Config) normalizeNetwork() error {
 		t.DNSUpstream = "127.0.0.1"
 	}
 	addr, err := netip.ParseAddr(t.DNSUpstream)
-	if err != nil || addr.Zone() != "" || addr.Is4In6() || addr.IsUnspecified() || addr.IsMulticast() || (!t.IPv6 && addr.Is6()) {
+	if err != nil {
 		return fmt.Errorf("dnsUpstream must be a literal, reachable DNS server IP")
 	}
-	if netip.MustParsePrefix("198.18.0.0/15").Contains(addr) || netip.MustParsePrefix("fc00::/18").Contains(addr) {
-		return fmt.Errorf("dnsUpstream overlaps the FakeDNS address pool")
+	if err := validateLiteralDNSAddr(addr, t.IPv6, "dnsUpstream"); err != nil {
+		return err
+	}
+	if t.DNSUpstreamURL != "" {
+		normalized, err := validateDNSUpstreamURL(t.DNSUpstreamURL, t.IPv6)
+		if err != nil {
+			return err
+		}
+		t.DNSUpstreamURL = normalized
 	}
 	if len(t.Bypass) > 256 {
 		return fmt.Errorf("at most 256 bypass prefixes are supported")
@@ -179,12 +294,12 @@ func addTransparent(config map[string]any, c Config) {
 		map[string]any{"type": "field", "inboundTag": []string{"__nadkop:dns-in"}, "outboundTag": "__nadkop:dns"},
 		map[string]any{"type": "field", "inboundTag": []string{"__nadkop:dns-upstream"}, "outboundTag": "direct"},
 	}, routing["rules"].([]any)...)
-	pools := []any{map[string]any{"ipPool": "198.18.0.0/15", "poolSize": 65535}}
-	fakeIPs := []string{"198.18.0.0/15"}
+	pools := []any{map[string]any{"ipPool": fakeDNSPoolV4, "poolSize": 65535}}
+	fakeIPs := []string{fakeDNSPoolV4}
 	strategy := "UseIPv4"
 	if t.IPv6 {
-		pools = append(pools, map[string]any{"ipPool": "fc00::/18", "poolSize": 65535})
-		fakeIPs = append(fakeIPs, "fc00::/18")
+		pools = append(pools, map[string]any{"ipPool": fakeDNSPoolV6, "poolSize": 65535})
+		fakeIPs = append(fakeIPs, fakeDNSPoolV6)
 		strategy = "UseIP"
 	}
 	if killSwitch && c.Default != "block" {
@@ -192,9 +307,13 @@ func addTransparent(config map[string]any, c Config) {
 	}
 	routing["rules"] = rules
 	config["fakedns"] = pools
+	upstream := t.DNSUpstream
+	if t.DNSUpstreamURL != "" {
+		upstream = t.DNSUpstreamURL
+	}
 	config["dns"] = map[string]any{"tag": "__nadkop:dns-upstream", "queryStrategy": strategy, "servers": []any{
 		map[string]any{"address": t.DNSUpstream, "domains": []string{"domain:lan", "domain:local", "domain:home.arpa"}, "skipFallback": true, "finalQuery": true},
-		"fakedns", t.DNSUpstream,
+		"fakedns", upstream,
 	}}
 }
 
@@ -217,6 +336,20 @@ func networkNFTWithPlan(c Config, plan zapretNFTPlan) (string, string) {
 	input := ""
 	if c.Transparent.Enabled {
 		t := c.Transparent
+		var bypassV4, bypassV6 []string
+		for _, prefix := range t.Bypass {
+			if strings.Contains(prefix, ":") {
+				bypassV6 = append(bypassV6, prefix)
+			} else {
+				bypassV4 = append(bypassV4, prefix)
+			}
+		}
+		if len(bypassV4) > 0 {
+			fmt.Fprintf(&rules, " set bypass_v4 {\n  type ipv4_addr\n  flags interval\n  auto-merge\n  elements = { %s }\n }\n", strings.Join(bypassV4, ", "))
+		}
+		if len(bypassV6) > 0 {
+			fmt.Fprintf(&rules, " set bypass_v6 {\n  type ipv6_addr\n  flags interval\n  auto-merge\n  elements = { %s }\n }\n", strings.Join(bypassV6, ", "))
+		}
 		quoted := make([]string, len(t.Interfaces))
 		for i, name := range t.Interfaces {
 			quoted[i] = fmt.Sprintf("%q", name)
@@ -230,25 +363,38 @@ func networkNFTWithPlan(c Config, plan zapretNFTPlan) (string, string) {
 		// including the router. DHCP, SSH, LuCI, local services and multicast stay local.
 		fmt.Fprintf(&rules, "  meta l4proto { tcp, udp } th dport 53 tproxy to :%d meta mark set meta mark | 0x10000 accept\n", t.DNSPort)
 		rules.WriteString("  fib daddr type local return\n")
-		fmt.Fprintf(&rules, "  ip daddr 198.18.0.0/15 meta l4proto { tcp, udp } tproxy ip to :%d meta mark set meta mark | 0x10000 accept\n", t.Port)
+		fmt.Fprintf(&rules, "  ip daddr %s meta l4proto { tcp, udp } tproxy ip to :%d meta mark set meta mark | 0x10000 accept\n", fakeDNSPoolV4, t.Port)
 		if t.IPv6 {
-			fmt.Fprintf(&rules, "  ip6 daddr fc00::/18 meta l4proto { tcp, udp } tproxy ip6 to :%d meta mark set meta mark | 0x10000 accept\n", t.Port)
+			fmt.Fprintf(&rules, "  ip6 daddr %s meta l4proto { tcp, udp } tproxy ip6 to :%d meta mark set meta mark | 0x10000 accept\n", fakeDNSPoolV6, t.Port)
 		}
-		rules.WriteString("  ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return\n")
+		fmt.Fprintf(&rules, "  ip daddr %s return\n", privateNetsV4)
 		if t.IPv6 {
-			rules.WriteString("  ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 } return\n")
+			fmt.Fprintf(&rules, "  ip6 daddr %s return\n", privateNetsV6)
 		}
-		for _, prefix := range t.Bypass {
-			family := "ip"
-			if strings.Contains(prefix, ":") {
-				family = "ip6"
-			}
-			fmt.Fprintf(&rules, "  %s daddr %s return\n", family, prefix)
+		if len(bypassV4) > 0 {
+			rules.WriteString("  ip daddr @bypass_v4 return\n")
+		}
+		if len(bypassV6) > 0 {
+			rules.WriteString("  ip6 daddr @bypass_v6 return\n")
+		}
+		if t.KillSwitchEnabled() {
+			// Return external DoT/DoQ so forward_guard rejects it cleanly on
+			// both OpenWrt 24.10 (6.6) and 25.12 (6.12) without prerouting reject.
+			rules.WriteString("  meta l4proto { tcp, udp } th dport 853 return\n")
 		}
 		fmt.Fprintf(&rules, "  meta l4proto { tcp, udp } tproxy to :%d meta mark set meta mark | 0x10000 accept\n }\n", t.Port)
 		fmt.Fprintf(&rules, " chain input_guard {\n  type filter hook input priority -10; policy accept;\n  iifname != \"lo\" meta l4proto { tcp, udp } th dport { %d, %d } meta mark & 0x10000 == 0 drop\n }\n", t.Port, t.DNSPort)
 		if t.KillSwitchEnabled() {
-			fmt.Fprintf(&rules, " chain forward_guard {\n  type filter hook forward priority -10; policy accept;\n  meta mark & 0x10000 == 0x10000 drop\n  iifname %s ip daddr 198.18.0.0/15 drop\n  iifname %s ip6 daddr fc00::/18 drop\n }\n", interfaces, interfaces)
+			rules.WriteString(" chain forward_guard {\n  type filter hook forward priority -10; policy accept;\n  meta mark & 0x10000 == 0x10000 drop\n")
+			fmt.Fprintf(&rules, "  iifname %s ip daddr %s drop\n  iifname %s ip6 daddr %s drop\n", interfaces, fakeDNSPoolV4, interfaces, fakeDNSPoolV6)
+			fmt.Fprintf(&rules, "  ip daddr %s return\n  ip6 daddr %s return\n", privateNetsV4, privateNetsV6)
+			if len(bypassV4) > 0 {
+				rules.WriteString("  ip daddr @bypass_v4 return\n")
+			}
+			if len(bypassV6) > 0 {
+				rules.WriteString("  ip6 daddr @bypass_v6 return\n")
+			}
+			fmt.Fprintf(&rules, "  iifname %s meta l4proto tcp th dport 853 reject with tcp reset\n  iifname %s meta l4proto udp th dport 853 reject\n }\n", interfaces, interfaces)
 		}
 		// A base-chain accept would still meet fw4's later input reject. This
 		// narrow exception is inserted into fw4 and restored by its include.

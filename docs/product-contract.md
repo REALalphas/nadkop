@@ -109,6 +109,7 @@ Sample settings (on top of sources/rules/default):
     "port": 12345,
     "dnsPort": 1053,
     "dnsUpstream": "127.0.0.1",
+    "dnsUpstreamURL": "",
     "ipv6": true,
     "killSwitch": true,
     "bypass": []
@@ -121,22 +122,44 @@ Only inbound TCP/UDP packets of the selected LAN devices are intercepted, no
 router OUTPUT interception. DNS on TCP/UDP 53 is handled ahead of exclusions,
 including requests to the router IP or an external DNS. When `killSwitch` is
 enabled (default when omitted), SVCB (64) and HTTPS (65) DNS queries are dropped
-so clients cannot use real address hints or ECH to bypass FakeDNS and sniffing.
+so clients cannot use real address hints or ECH to bypass FakeDNS and sniffing,
+and external DoT/DoQ traffic on TCP/UDP port 853 is returned from `prerouting`
+and rejected in `forward_guard` (TCP reset for TCP 853, reject for UDP 853) so
+clients fall back to intercepted port 53 DNS cleanly on both OpenWrt 24.10
+(kernel 6.6) and 25.12 (kernel 6.12). Private/local destinations and router-local
+DoT listeners stay allowed. To allow a custom external DoT/DoQ server, add its
+IP or CIDR to `transparent.bypass` (compiled into named nft sets `bypass_v4` /
+`bypass_v6`, omitted when empty), or set `killSwitch: false` to disable the
+kill-switch guards.
 FakeDNS binds IP and name for protocol routing without HTTP/SNI. Pool addresses:
 198.18.0.0/15 and fc00::/18; with `killSwitch` enabled and `default: "direct"`,
 unmapped FakeDNS pool addresses fall through to `block`. Plain Xray IP conditions
 resolve via real DNS; `lan`, `local`, `home.arpa` resolve via the plain upstream.
 The default is the router dnsmasq on 127.0.0.1:53; its UCI configuration is untouched.
 
+Optional `transparent.dnsUpstreamURL` configures an encrypted DNS upstream for
+Xray's internal DNS (`__nadkop:dns-upstream`) after `fakedns`, separate from
+`dnsUpstream`. It accepts only literal-IP URLs of the form
+`https+local://<ip>[:port][/path]` or `tls+local://<ip>[:port]` (no hostnames,
+to avoid bootstrap loops); IPv6 addresses require `ipv6: true`, and unspecified,
+multicast, zone, IPv4-mapped IPv6, and FakeDNS pool addresses are rejected.
+`dnsUpstream` stays a literal IP for `.lan`/`.local`/`.home.arpa`
+(`skipFallback: true`, `finalQuery: true`), the DNS `dokodemo-door` inbound, and
+`nonIPQuery: "skip"`. If the configured DoH/DoT IP is blocked by the ISP, Xray
+DNS fails closed rather than silently leaking to ISP DNS.
+
 The router's own addresses, private networks, link-local, and multicast pass without Xray;
-extra exclusions go in bypass. DNS and FakeDNS pools are checked ahead of
+extra exclusions go in `bypass` (named sets `bypass_v4` and `bypass_v6` inside
+`table inet nadkop`, omitted when empty). DNS and FakeDNS pools are checked ahead of
 these exclusions. That means direct connections to private IPs do not fall
 under Xray rules. IPv6 is enabled together with its own policy route; with `ipv6:false`
 its TCP/UDP is blocked on the selected LAN devices to prevent bypass.
 When `killSwitch` is enabled (default), a `forward_guard` chain in `inet nadkop`
 (priority -10) drops any packet marked 0x10000 and any forwarded FakeDNS pool
 traffic from the selected LAN devices so packets cannot leak directly out WAN if
-policy routing is lost. Set `killSwitch: false` to disable these three guards.
+policy routing is lost, then returns private networks and `@bypass_v4`/`@bypass_v6`
+before rejecting external TCP/UDP port 853. Set `killSwitch: false` to disable
+these guards.
 ICMP, ARP, and IPv6 NDP are not proxied. The dedicated TPROXY/DNS ports are closed to
 unmarked inbound connections outside loopback.
 
@@ -145,22 +168,28 @@ may match by sniffing, other connections by IP; a hidden
 encrypted name without local DNS cannot be recovered. This is a mechanism boundary
 that tests must not present as traffic-decryption support.
 
-Xray's internal DNS (`__nadkop:dns-upstream`) always uses `direct` to `dnsUpstream`
+Xray's internal DNS (`__nadkop:dns-upstream`) always uses `direct` to
+`dnsUpstreamURL` (when set) or `dnsUpstream`
 so proxy server domain names can bootstrap and `.lan`/`.local`/`.home.arpa` stay
 reachable without assuming a single global VPN outbound. Whenever any active rule
 uses IP/CIDR, `geoip:*`, or `mixed:*`, routing uses `IPOnDemand`. To prevent
-`IPOnDemand` from resolving later `proxy` domains via `dnsUpstream` (default
-`127.0.0.1`, router dnsmasq / ISP DNS) or routing them `direct`/`zapret` on a
-matching edge or anycast IP, compilation automatically emits domain matches
-from the first IP rule through the last `proxy` domain rule ahead of IP matches
-in that span (while preserving relative order among domain matches and among IP
-matches). Non-IP DNS queries forwarded with `nonIPQuery: "skip"` (such as `TXT`,
+`IPOnDemand` from resolving later `proxy` domains via `dnsUpstreamURL` or
+`dnsUpstream` (default `127.0.0.1`, router dnsmasq / ISP DNS) or routing them
+`direct`/`zapret` on a matching edge or anycast IP, compilation automatically
+emits domain matches from the first IP rule through the last `proxy` domain
+rule ahead of IP matches in that span (while preserving relative order among
+domain matches and among IP matches, and not hoisting across a pure-L4 barrier
+rule). Non-IP DNS queries forwarded with `nonIPQuery: "skip"` (such as `TXT`,
 `SRV`, `CNAME`, `MX`, `PTR`) also go directly to `dnsUpstream` so standard LAN
-and service lookups keep working. Configure `dnsUpstream` (or router dnsmasq)
-to use a trusted non-ISP/encrypted resolver when ISP DNS visibility is a concern
-for unmatched domains. Diagnostics still emit the legacy non-fatal
-`runtime-ipondemand` warning for older applied `runtime.json` artifacts until
-the configuration is re-applied.
+and service lookups keep working. Configure `dnsUpstreamURL` (`https+local://`
+or `tls+local://`), `dnsUpstream`, or router dnsmasq to use a trusted
+non-ISP/encrypted resolver when ISP DNS visibility is a concern for unmatched
+domains. Diagnostics emit a non-fatal warning on the `routes` check step and in
+runtime diagnostics (`runtime-ipondemand`) when an active IP rule still precedes
+a `proxy` domain rule (for example across a pure-L4 barrier or in older applied
+`runtime.json` artifacts), a fail-closed reachability note when `dnsUpstreamURL`
+is set, and a non-intrusive hint when IP rules are active with
+`dnsUpstream: "127.0.0.1"` and no `dnsUpstreamURL`.
 
 ## Applying and OpenWrt interaction
 
