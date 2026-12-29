@@ -414,10 +414,10 @@ func TestNFQWSProfileOrderAndUDPNoTCPLeak(t *testing.T) {
 	}
 	// Transparent postrouting isolates with 0x70000000 == 0x10000000 and unions UDP ports.
 	nft := string(a.NFT)
-	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x70000000 == 0x10000000 tcp dport { 80, 443 } queue num 200 bypass`) {
+	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x70000000 == 0x10000000 tcp dport { 80, 443 } ct original packets 1-10 queue num 200 bypass`) {
 		t.Fatalf("missing transparent TCP isolated queue rule:\n%s", nft)
 	}
-	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x70000000 == 0x10000000 udp dport { 19294-19344, 50000-65535 } queue num 200 bypass`) {
+	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x70000000 == 0x10000000 udp dport { 19294-19344, 50000-65535 } ct original packets 1-10 queue num 200 bypass`) {
 		t.Fatalf("missing transparent UDP union isolated queue rule:\n%s", nft)
 	}
 	if strings.Contains(nft, "0x60000000") {
@@ -441,14 +441,14 @@ func TestPostroutingIsolationSOCKSOnlyVsTransparent(t *testing.T) {
 		t.Fatal(err)
 	}
 	nft := string(a.NFT)
-	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x60000000 == 0 tcp dport { 80, 443 } queue num 200 bypass`) {
+	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x60000000 == 0 tcp dport { 80, 443 } ct original packets 1-10 queue num 200 bypass`) {
 		t.Fatalf("SOCKS-only missing legacy TCP rule:\n%s", nft)
 	}
-	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x60000000 == 0 udp dport { 443 } queue num 200 bypass`) {
+	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x60000000 == 0 udp dport { 443 } ct original packets 1-10 queue num 200 bypass`) {
 		t.Fatalf("SOCKS-only missing legacy UDP rule:\n%s", nft)
 	}
 	// Port 443 is already covered by legacy UDP 443, so pure-L4/L7 profile rule only adds 50000-65535 with 0x70000000 == 0x10000000.
-	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x70000000 == 0x10000000 udp dport { 50000-65535 } queue num 200 bypass`) {
+	if !strings.Contains(nft, `oifname "eth0" meta mark & 0x70000000 == 0x10000000 udp dport { 50000-65535 } ct original packets 1-10 queue num 200 bypass`) {
 		t.Fatalf("SOCKS-only missing isolated L4/L7 UDP rule:\n%s", nft)
 	}
 
@@ -468,7 +468,7 @@ func TestPostroutingIsolationSOCKSOnlyVsTransparent(t *testing.T) {
 	if strings.Contains(nft2, "0x60000000") {
 		t.Fatalf("pure L4/L7 SOCKS-only must not emit 0x60000000 rule:\n%s", nft2)
 	}
-	if !strings.Contains(nft2, `oifname "eth0" meta mark & 0x70000000 == 0x10000000 udp dport { 50000-65535 } queue num 200 bypass`) {
+	if !strings.Contains(nft2, `oifname "eth0" meta mark & 0x70000000 == 0x10000000 udp dport { 50000-65535 } ct original packets 1-10 queue num 200 bypass`) {
 		t.Fatalf("pure L4/L7 SOCKS-only missing isolated rule:\n%s", nft2)
 	}
 	var rt RuntimeSettings

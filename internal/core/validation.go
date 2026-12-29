@@ -28,16 +28,25 @@ func ValidateRuleSets(c Config, path string) error {
 }
 
 func ValidateRuleAssets(c Config, geoPath, listsPath string) error {
+	defaultAction := c.Default
+	if defaultAction == "" {
+		defaultAction = "direct"
+	}
 	var db *GeoDatabase
 	// Retain only the compatibility result, never expanded strings or slices.
-	validated := map[string]bool{}
+	type assetCheck struct {
+		compatible bool
+		hasIPs     bool
+	}
+	validated := map[string]assetCheck{}
 	definedLists := map[string]RuleList{}
 	for _, list := range c.Lists {
 		definedLists[list.Name] = list
 	}
-	validatedLists := map[string]bool{}
+	validatedLists := map[string]assetCheck{}
 	for i, rule := range c.Rules {
 		rule = rule.Active()
+		ipCount := len(rule.IPs)
 		if len(rule.Sets) > 0 {
 			if db == nil {
 				var err error
@@ -47,22 +56,25 @@ func ValidateRuleAssets(c Config, geoPath, listsPath string) error {
 				}
 			}
 			for _, set := range rule.Sets {
-				compatible, known := validated[set]
+				check, known := validated[set]
 				if !known {
-					domains, _, err := db.Expand(set)
+					domains, ips, err := db.Expand(set)
 					if err != nil {
 						return ruleError(i, "sets", "Set \"%s\" is not available in the installed databases. Update databases or remove the set.", set)
 					}
-					compatible = true
+					check = assetCheck{compatible: true, hasIPs: len(ips) > 0}
 					for _, domain := range domains {
 						if !strings.HasPrefix(domain, "domain:") && !strings.HasPrefix(domain, "full:") {
-							compatible = false
+							check.compatible = false
 							break
 						}
 					}
-					validated[set] = compatible
+					validated[set] = check
 				}
-				if rule.Action == "zapret" && !compatible {
+				if check.hasIPs {
+					ipCount++
+				}
+				if rule.Action == "zapret" && !check.compatible {
 					return ruleError(i, "sets", "Set \"%s\" is incompatible with Zapret. Select another action or remove the set.", set)
 				}
 			}
@@ -72,26 +84,32 @@ func ValidateRuleAssets(c Config, geoPath, listsPath string) error {
 			if !ok {
 				return ruleError(i, "lists", "List \"%s\" is not defined. Add it in Settings -> Remote lists.", name)
 			}
-			compatible, known := validatedLists[name]
+			check, known := validatedLists[name]
 			if !known {
 				entries, _, err := ReadRuleListFile(listsPath, list)
 				if err != nil {
 					return ruleError(i, "lists", "List \"%s\" is unavailable: %s", name, err.Error())
 				}
-				compatible = true
+				check = assetCheck{compatible: true, hasIPs: list.Kind == "ips" && len(entries) > 0}
 				if list.Kind == "domains" {
 					for _, domain := range entries {
 						if !strings.HasPrefix(domain, "domain:") && !strings.HasPrefix(domain, "full:") {
-							compatible = false
+							check.compatible = false
 							break
 						}
 					}
 				}
-				validatedLists[name] = compatible
+				validatedLists[name] = check
 			}
-			if rule.Action == "zapret" && !compatible {
+			if check.hasIPs {
+				ipCount++
+			}
+			if rule.Action == "zapret" && !check.compatible {
 				return ruleError(i, "lists", "List \"%s\" is incompatible with Zapret. Select another action or remove the list.", name)
 			}
+		}
+		if err := validateDomainlessZapretDefault(defaultAction, i, rule, ipCount); err != nil {
+			return err
 		}
 	}
 	return nil
