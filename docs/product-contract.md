@@ -36,7 +36,9 @@ transport fields are:
   `start <= end` (e.g. `443`, `19294-19344`, `50000-65535`).
 - `zapretL7`: allowlist `http`, `tls`, `quic`, `wireguard`, `dht`, `discord`,
   `stun`, `unknown` (active only when `action == "zapret"`, preserved inactive
-  when switching action).
+  when switching action). Domain-bearing protocols (`http`, `tls`, `quic`) carry
+  Host/SNI metadata; domainless raw-IP protocols (`discord`, `stun`, `wireguard`,
+  `dht`, `unknown`) never carry SNI that Xray can sniff for domain matching.
 
 A rule may omit `domains`, `ips`, and `sets` if and only if transport is active.
 When splitting a rule with both `domains` and `ips` into separate Xray rules,
@@ -60,23 +62,48 @@ fail validation or block save/apply.
 `direct` uses a direct connection, `block` blocks, `proxy` uses
 the selected server or group. `zapret` uses a separate freedom outbound with
 mark `0x10000000` (including pure-L4/L7 Zapret rules, which compile into Xray
-with `outboundTag: "__nadkop:zapret"`). Plain direct and proxy sockets with
+with `outboundTag: "__nadkop:zapret"`). When a `zapret` rule enables an active
+domainless `zapretL7` protocol (`discord`, `stun`, `wireguard`, `dht`, or
+`unknown` on TCP and/or UDP matching `network`) with no IP destination scope
+(no explicit IP/CIDR and no IP-expanding set or list):
+- Under `default: "direct"`, compilation emits a deduplicated trailing fallback
+  rule (`network: "udp"`, `"tcp"`, or `"tcp,udp"`, plus merged `port` if
+  restricted) placed after all explicit user rules, public DoH IP blocks, and
+  unmapped FakeDNS blocks, right before `default: "direct"`. This fallback
+  never hijacks earlier or later explicit VPN/block/direct rules and never acts
+  as an `IPOnDemand` hoisting barrier. If the rule also has
+  `domains`/`sets`/`lists`, those keep compiling normally at the rule's own
+  position without forcing `network: "udp"`. If a pure-L4 rule also enables
+  domain-bearing TCP L7 (`http` or `tls` with TCP allowed), only that TCP
+  portion stays inline while domainless traffic is deferred to the trailing
+  fallback.
+- Under `default: "block"`, validation and compilation reject the rule rather
+  than silently bypassing `default: "block"` (on either UDP or TCP); the user
+  must add explicit destination IP/CIDR (or IP sets/lists) or switch `default`
+  to `"direct"`.
+Plain direct and proxy sockets with
 Zapret present get `0x20000000` and never enter its queue. Mark `0x40000000`
 excludes repeated nfqws packet processing. Custom sockopt bits are preserved;
 overlap with reserved bits is rejected, including nested settings.
 
 In `nfqws`, the first matching profile wins, so profiles are emitted in this
-exact order separated by `--new`: (1) L7 profiles (rules with `zapretL7`, no
-`--hostlist`/`--ipset`), (2) `--hostlist` profile (`zapret-hosts.txt` +
-`zapretArgs`), (3) `--ipset` profile (`zapret-ips.txt` + `zapretArgs`), and
-(4) L4-only profiles (transport-only Zapret rules without `zapretL7`, no
-`--hostlist`/`--ipset`). Optional `zapretUdpArgs` overrides the clean default
-UDP desync (`--dpi-desync=fake --dpi-desync-repeats=6`) for L4/L7 UDP profiles;
-TCP-only flags such as `multidisorder`, `multisplit`, `badseq`, and `md5sig`
-never leak into UDP profiles and are rejected in `zapretUdpArgs`.
+exact order separated by `--new`: (1) domainless and pure-L4 L7 profiles (no
+`--hostlist`/`--ipset`), (2) hostlist-scoped domain-bearing L7 profiles (`http`,
+`tls`, `quic` from domain/set/list-scoped rules without IPs, emitted with
+`--hostlist=/var/run/nadkop/current/zapret-hosts.txt` so trailing fallbacks
+cannot desync unrelated `direct` traffic), (3) `--hostlist` profile
+(`zapret-hosts.txt` + `zapretArgs`), (4) `--ipset` profile (`zapret-ips.txt` +
+`zapretArgs`), and (5) L4-only profiles (transport-only Zapret rules without
+`zapretL7`, no `--hostlist`/`--ipset`). Optional `zapretUdpArgs` overrides the
+clean default UDP desync (`--dpi-desync=fake --dpi-desync-repeats=6`) for L4/L7
+UDP profiles; TCP-only flags such as `multidisorder`, `multisplit`, `badseq`,
+and `md5sig` never leak into UDP profiles and are rejected in `zapretUdpArgs`.
 
-In `inet nadkop` `postrouting`, rules always match `oifname <wan>` and use the
-union of TCP/UDP ports from `zapretArgs` and all active L4/L7 Zapret profiles.
+In `inet nadkop` `postrouting`, rules always match `oifname <wan>`, use the
+union of TCP/UDP ports from `zapretArgs` and all active L4/L7 Zapret profiles,
+and limit queueing to `ct original packets 1-10` so only initial handshake and
+L7-discovery packets enter userspace `nfqws` while established high-volume flows
+stay in kernel space.
 When `transparent: true`, `postrouting` matches
 `meta mark & 0x70000000 == 0x10000000` so router (`0x0`), bypass (`0x20000000`),
 Podkop (`0x100000`), nfqws fake packets (`0x40000000`), and tuner probes

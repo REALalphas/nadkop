@@ -530,7 +530,7 @@ func TestProductPortFilterFollowsStrategy(t *testing.T) {
 		want, absent string
 	}{
 		{[]string{"--filter-tcp=8080,8443-8445", "--dpi-desync=fake"}, "tcp dport { 8080, 8443-8445 }", "udp dport"},
-		{[]string{"--filter-udp=*", "--dpi-desync=fake"}, "meta l4proto udp queue", "tcp dport"},
+		{[]string{"--filter-udp=*", "--dpi-desync=fake"}, "meta l4proto udp ct original packets 1-10 queue", "tcp dport"},
 		{[]string{"--filter-tcp=~443", "--dpi-desync=fake"}, "tcp dport != { 443 }", "udp dport"},
 		{[]string{"--dpi-desync=fake"}, "udp dport { 443 }", "never-present"},
 	} {

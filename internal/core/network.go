@@ -465,9 +465,10 @@ func networkNFTWithPlan(c Config, plan zapretNFTPlan) (string, string) {
 				legacy = map[string]string{"tcp": "80,443", "udp": "443"}
 			}
 		}
+		const zapretCTOriginalPacketsCap = "1-10"
 		emitQueueRule := func(markMatch, spec, protocol string) {
 			if match, err := portFilter(spec, protocol); err == nil {
-				fmt.Fprintf(&rules, "  oifname %q %s %s queue num 200 bypass\n", c.WANInterface, markMatch, match)
+				fmt.Fprintf(&rules, "  oifname %q %s %s ct original packets %s queue num 200 bypass\n", c.WANInterface, markMatch, match, zapretCTOriginalPacketsCap)
 			}
 		}
 		for _, protocol := range []string{"tcp", "udp"} {

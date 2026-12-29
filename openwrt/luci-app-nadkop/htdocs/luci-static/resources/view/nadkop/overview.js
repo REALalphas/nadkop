@@ -793,6 +793,7 @@ return view.extend({
   }
   var zapretL7Protocols = ['http', 'tls', 'quic', 'wireguard', 'dht', 'discord', 'stun', 'unknown'];
   var zapretL7UDPOnly = { quic: true, wireguard: true, dht: true, discord: true, stun: true };
+  var zapretL7Domainless = { wireguard: true, dht: true, discord: true, stun: true, unknown: true };
   function ruleHasActiveTransport(rule, action) {
    var conditions = ruleMatchers(rule);
    if (!conditions.transport) return false;
@@ -1397,8 +1398,11 @@ return view.extend({
    var selected=rule.zapretL7||[];
    return E('div',{'class':'nk-l7-chips'},zapretL7Protocols.map(function(proto){
     var active=selected.indexOf(proto)>=0;
+    var tip=zapretL7Domainless[proto]
+     ? proto+': domainless raw-IP L7 (inspects unmatched UDP traffic after VPN/block/direct rules when no IP/CIDR is set)'
+     : proto+': domain-bearing L7 (carries Host/SNI)';
     return E('button',{type:'button','class':'cbi-button '+(active?'cbi-button-action is-active':'cbi-button-neutral')+' nk-action nk-l7-chip',
-     'data-l7-proto':proto,'aria-pressed':String(active),
+     'data-l7-proto':proto,'aria-pressed':String(active),title:tip,
      click:function(){
       var cur=(rule.zapretL7||[]).slice(),idx=cur.indexOf(proto);
       if(idx>=0)cur.splice(idx,1);else cur.push(proto);
@@ -1509,9 +1513,9 @@ return view.extend({
      field('Network', select(r.network||'', [['','Any (TCP + UDP)'],['tcp','TCP only'],['udp','UDP only'],['tcp,udp','TCP + UDP']], function(value){
       if(value)r.network=value;else delete r.network;
       changed();paintActionCompatibility();
-     }), 'Optional L4 protocol filter combined with AND against destination matchers (domains/IPs/sets).'),
-     field('Ports', portsEditor(r), 'Optional port or range list (comma/space separated, e.g. 443, 19294-19344, 50000-65535).'),
-     r.action==='zapret' ? field('Zapret L7 protocols', zapretL7Editor(r,i), 'Active only for the Zapret action. Selected protocols emit top-priority nfqws --filter-l7 profiles without hostlist/ipset.') : ''
+     }), 'Optional L4 protocol filter combined with AND against destination matchers (domains/IPs/sets/lists). Also restricts scope of domainless Zapret L7 fallback.'),
+     field('Ports', portsEditor(r), 'Optional port or range list (comma/space separated, e.g. 443, 19294-19344, 50000-65535). Also restricts scope of domainless Zapret L7 fallback.'),
+     r.action==='zapret' ? field('Zapret L7 protocols', zapretL7Editor(r,i), 'Active only for the Zapret action. Selected protocols emit top-priority nfqws --filter-l7 profiles without hostlist/ipset. Enabling domainless L7 (discord, stun, wireguard, dht, unknown) without IP/CIDR automatically inspects unmatched UDP voice/media traffic after all VPN, block, and direct rules (before default "direct"), without breaking VPN or TCP/domain rules. Use Network/Ports to restrict scope; when default action is "block", explicit destination IPs or IP sets/lists are required.') : ''
     ].filter(Boolean)));
 
     return E('section', { 'class': 'cbi-section nk-rule', 'data-rule-index': String(i),
