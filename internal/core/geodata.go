@@ -94,24 +94,33 @@ func geoFields(data []byte, visit func(geoField) error) error {
 }
 
 type geoEntry struct {
-	code       string
-	raw        []byte
-	count      int
-	attributes []string
-	zapret     bool
-	inverse    bool
+	code         string
+	raw          []byte
+	count        int
+	domainCount  int
+	fullCount    int
+	regexpCount  int
+	keywordCount int
+	attributes   []string
+	zapret       bool
+	inverse      bool
 }
 type GeoDatabase struct {
 	site, ip map[string]geoEntry
 	dir      string
 }
 type GeoItem struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Kind        string `json:"kind"`
-	Count       int    `json:"count"`
-	Zapret      bool   `json:"zapret"`
-	Unsupported string `json:"unsupported,omitempty"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Kind         string `json:"kind"`
+	Count        int    `json:"count"`
+	Total        int    `json:"total,omitempty"`
+	FullCount    int    `json:"fullCount,omitempty"`
+	DomainCount  int    `json:"domainCount,omitempty"`
+	RegexpCount  int    `json:"regexpCount,omitempty"`
+	KeywordCount int    `json:"keywordCount,omitempty"`
+	Zapret       bool   `json:"zapret"`
+	Unsupported  string `json:"unsupported,omitempty"`
 }
 
 type GeoEntryPreview struct {
@@ -239,8 +248,17 @@ func parseGeo(data []byte, kind string) (map[string]geoEntry, error) {
 				}); err != nil {
 					return err
 				}
-				if typ < 2 {
+				switch typ {
+				case 0:
+					entry.keywordCount++
 					entry.zapret = false
+				case 1:
+					entry.regexpCount++
+					entry.zapret = false
+				case 2:
+					entry.domainCount++
+				case 3:
+					entry.fullCount++
 				}
 				return nil
 			}); err != nil {
@@ -318,7 +336,18 @@ func OpenGeoDatabase(root string) (*GeoDatabase, error) {
 func (db *GeoDatabase) Catalogue() []GeoItem {
 	items := []GeoItem{}
 	for name, entry := range db.site {
-		items = append(items, GeoItem{"geosite:" + name, name, "geosite", entry.count, entry.zapret, ""})
+		items = append(items, GeoItem{
+			ID:           "geosite:" + name,
+			Name:         name,
+			Kind:         "geosite",
+			Count:        entry.count,
+			Total:        entry.count,
+			FullCount:    entry.fullCount,
+			DomainCount:  entry.domainCount,
+			RegexpCount:  entry.regexpCount,
+			KeywordCount: entry.keywordCount,
+			Zapret:       entry.zapret,
+		})
 		for _, attr := range entry.attributes {
 			selector := "geosite:" + name + "@" + attr
 			domains, _, err := db.Expand(selector)
@@ -327,10 +356,34 @@ func (db *GeoDatabase) Catalogue() []GeoItem {
 			if err != nil {
 				reason = "Set is not available in the loaded database."
 			}
+			var fullCount, domainCount, regexpCount, keywordCount int
 			for _, domain := range domains {
-				supported = supported && (strings.HasPrefix(domain, "domain:") || strings.HasPrefix(domain, "full:"))
+				switch {
+				case strings.HasPrefix(domain, "domain:"):
+					domainCount++
+				case strings.HasPrefix(domain, "full:"):
+					fullCount++
+				case strings.HasPrefix(domain, "regexp:"):
+					regexpCount++
+					supported = false
+				default:
+					keywordCount++
+					supported = false
+				}
 			}
-			items = append(items, GeoItem{selector, name + "@" + attr, "geosite", len(domains), supported, reason})
+			items = append(items, GeoItem{
+				ID:           selector,
+				Name:         name + "@" + attr,
+				Kind:         "geosite",
+				Count:        len(domains),
+				Total:        len(domains),
+				FullCount:    fullCount,
+				DomainCount:  domainCount,
+				RegexpCount:  regexpCount,
+				KeywordCount: keywordCount,
+				Zapret:       supported,
+				Unsupported:  reason,
+			})
 		}
 	}
 	for name, entry := range db.ip {
@@ -338,9 +391,29 @@ func (db *GeoDatabase) Catalogue() []GeoItem {
 		if entry.inverse {
 			reason = "Inverse GeoIP is not supported. Select another set."
 		}
-		items = append(items, GeoItem{"geoip:" + name, name, "geoip", entry.count, entry.zapret, reason})
+		items = append(items, GeoItem{
+			ID:          "geoip:" + name,
+			Name:        name,
+			Kind:        "geoip",
+			Count:       entry.count,
+			Total:       entry.count,
+			Zapret:      entry.zapret,
+			Unsupported: reason,
+		})
 		if site, ok := db.site[name]; ok {
-			items = append(items, GeoItem{"mixed:" + name, name, "mixed", site.count + entry.count, site.zapret && entry.zapret, reason})
+			items = append(items, GeoItem{
+				ID:           "mixed:" + name,
+				Name:         name,
+				Kind:         "mixed",
+				Count:        site.count + entry.count,
+				Total:        site.count + entry.count,
+				FullCount:    site.fullCount,
+				DomainCount:  site.domainCount,
+				RegexpCount:  site.regexpCount,
+				KeywordCount: site.keywordCount,
+				Zapret:       site.zapret && entry.zapret,
+				Unsupported:  reason,
+			})
 		}
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })

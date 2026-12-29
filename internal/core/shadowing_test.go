@@ -140,13 +140,19 @@ func TestShadowingOverlapThreshold(t *testing.T) {
 		t.Fatalf("expected 80%% warning, got %+v", got)
 	}
 
-	// 4 out of 6 covered = 66% -> no warning
+	// 4 out of 6 covered = 66% -> no rule-level finding, 4 per-item findings (SafeToMove=false because moving would shadow Rule 1).
 	belowThreshold := Config{Rules: []Rule{
 		{Domains: []string{"a.test", "b.test", "c.test", "d.test"}, Action: "direct"},
 		{Domains: []string{"a.test", "b.test", "c.test", "d.test", "e.test", "f.test"}, Action: "block"},
 	}}
-	if got := AnalyzeRuleShadowingWithDB(belowThreshold, nil); len(got) != 0 {
-		t.Fatalf("expected no finding below 80%% overlap, got %+v", got)
+	got = AnalyzeRuleShadowingWithDB(belowThreshold, nil)
+	if len(got) != 4 {
+		t.Fatalf("expected 4 per-item findings below 80%% rule overlap, got %+v", got)
+	}
+	for _, f := range got {
+		if f.Scope != "item" || f.ItemKind != "domain" || f.OverlapPct != 100 || f.SafeToMove {
+			t.Fatalf("unexpected per-item finding: %+v", f)
+		}
 	}
 
 	// Duplicate broader entries must not double-count a single covered target.
@@ -154,8 +160,9 @@ func TestShadowingOverlapThreshold(t *testing.T) {
 		{Domains: []string{"google.com", "sub.google.com"}, Action: "direct"},
 		{Domains: []string{"a.sub.google.com", "other.example"}, Action: "block"},
 	}}
-	if got := AnalyzeRuleShadowingWithDB(noDoubleCount, nil); len(got) != 0 {
-		t.Fatalf("expected no finding after deduped overlap (50%%), got %+v", got)
+	got = AnalyzeRuleShadowingWithDB(noDoubleCount, nil)
+	if len(got) != 1 || got[0].Scope != "item" || got[0].Item != "a.sub.google.com" || got[0].OverlapPct != 100 {
+		t.Fatalf("expected only 1 per-item finding after deduped overlap (50%% rule), got %+v", got)
 	}
 }
 
@@ -228,8 +235,14 @@ func TestShadowingMissingGeodataHandledGracefully(t *testing.T) {
 		{Domains: []string{"other.example.com"}, Sets: []string{"geosite:missing"}, Action: "block"},
 	}}
 	got := AnalyzeRuleShadowing(cfg, missing)
-	if len(got) != 1 || got[0].RuleIndex != 3 || got[0].ShadowedBy != 2 || got[0].Severity != "warning" {
-		t.Fatalf("expected only domain-only finding when geodata is missing, got %+v", got)
+	if len(got) != 2 {
+		t.Fatalf("expected 1 rule-level and 1 explicit item finding when geodata is missing, got %+v", got)
+	}
+	if got[0].Scope != "rule" || got[0].RuleIndex != 3 || got[0].ShadowedBy != 2 || got[0].Severity != "warning" {
+		t.Fatalf("unexpected rule-level finding: %+v", got[0])
+	}
+	if got[1].Scope != "item" || got[1].RuleIndex != 4 || got[1].ShadowedBy != 2 || got[1].Item != "other.example.com" || got[1].ItemKind != "domain" {
+		t.Fatalf("unexpected explicit item finding: %+v", got[1])
 	}
 }
 
@@ -321,7 +334,263 @@ func TestShadowingCapAndDisabledConditions(t *testing.T) {
 		{Domains: []string{"example.com"}, Action: "direct"},
 		{Domains: []string{"sub.example.com"}, Lists: []string{"custom-list"}, Action: "block"},
 	}}
-	if got := AnalyzeRuleShadowingWithDB(withLists, nil); len(got) != 0 {
-		t.Fatalf("expected unexpanded remote list rule to avoid false-positive shadowing, got %+v", got)
+	got = AnalyzeRuleShadowingWithDB(withLists, nil)
+	if len(got) != 1 || got[0].Scope != "item" || got[0].Item != "sub.example.com" || got[0].OverlapPct != 100 {
+		t.Fatalf("expected no rule-level finding and 1 explicit item finding with unexpanded remote list, got %+v", got)
+	}
+}
+
+func TestShadowingMixedLargeSetAndShadowedSmallSet(t *testing.T) {
+	root := t.TempDir()
+	pbDomain := func(typ uint64, val string, attrs ...string) []byte {
+		b := append(pbInt(1, typ), pbString(2, []byte(val))...)
+		for _, a := range attrs {
+			b = append(b, pbString(3, pbString(1, []byte(a)))...)
+		}
+		return pbString(2, b)
+	}
+	pbEntry := func(code string, domains ...[]byte) []byte {
+		e := pbString(1, []byte(code))
+		for _, d := range domains {
+			e = append(e, d...)
+		}
+		return pbString(1, e)
+	}
+	var bigDomains [][]byte
+	for i := 0; i < 50; i++ {
+		bigDomains = append(bigDomains, pbDomain(2, fmt.Sprintf("ad%d.example", i)))
+	}
+	video := pbEntry("VIDEO",
+		pbDomain(2, "video.example"),
+		pbDomain(2, "cdn.video.example"),
+		pbDomain(2, "ads.video.example", "ads"),
+	)
+	bigAds := pbEntry("BIG-ADS", bigDomains...)
+	site := append(video, bigAds...)
+	cidr := append(pbString(1, []byte{198, 51, 100, 0}), pbInt(2, 24)...)
+	ip := pbString(1, append(pbString(1, []byte("TEST")), pbString(2, cidr)...))
+	if err := InstallGeoFiles(root, site, ip); err != nil {
+		t.Fatal(err)
+	}
+	db, err := OpenGeoDatabase(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := Config{Rules: []Rule{
+		{Name: "Streaming", Sets: []string{"geosite:video"}, Action: "proxy", NodeRef: "srv_11111111111111111111111111111111"},
+		{Name: "Ads Block", Sets: []string{"geosite:big-ads", "geosite:video@ads"}, Action: "block"},
+	}}
+	got := AnalyzeRuleShadowingWithDB(cfg, db)
+	if len(got) != 1 {
+		t.Fatalf("expected 1 per-item finding for shadowed small set inside large rule, got %+v", got)
+	}
+	f := got[0]
+	if f.Severity != "warning" || f.Scope != "item" || f.Item != "geosite:video@ads" || f.ItemKind != "set" {
+		t.Fatalf("unexpected finding: %+v", f)
+	}
+	if f.RuleIndex != 1 || f.RuleName != "Ads Block" || f.ShadowedBy != 0 || f.ShadowedByName != "Streaming" {
+		t.Fatalf("unexpected rule references: %+v", f)
+	}
+	if f.OverlapPct != 100 || f.OverlapCount != 1 || f.TotalCount != 1 || !f.SafeToMove {
+		t.Fatalf("unexpected overlap/safeToMove: %+v", f)
+	}
+	if strings.Contains(f.Message, "srv_") {
+		t.Fatalf("finding leaked server ID: %s", f.Message)
+	}
+	if !strings.Contains(f.Message, "geosite:video@ads") || !strings.Contains(f.Message, "move Rule 2 above Rule 1") {
+		t.Fatalf("unexpected message: %s", f.Message)
+	}
+}
+
+func TestShadowingPerItemSuppressionAndLists(t *testing.T) {
+	// Same action/node suppresses per-item findings to prevent noise.
+	sameAction := Config{Rules: []Rule{
+		{Domains: []string{"a.test", "b.test"}, Action: "proxy", NodeRef: "srv_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{Domains: []string{"sub.a.test", "unrelated.test"}, Action: "proxy", NodeRef: "srv_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+	}}
+	if got := AnalyzeRuleShadowingWithDB(sameAction, nil); len(got) != 0 {
+		t.Fatalf("expected no per-item noise for same action/node, got %+v", got)
+	}
+
+	// Different node emits per-item warning without leaking node refs.
+	diffNode := Config{Rules: []Rule{
+		{Domains: []string{"a.test", "b.test"}, Action: "proxy", NodeRef: "srv_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{Domains: []string{"sub.a.test", "unrelated.test"}, Action: "proxy", NodeRef: "srv_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+	}}
+	got := AnalyzeRuleShadowingWithDB(diffNode, nil)
+	if len(got) != 1 || got[0].Scope != "item" || got[0].Item != "sub.a.test" || got[0].Severity != "warning" {
+		t.Fatalf("expected 1 per-item warning for different node, got %+v", got)
+	}
+
+	// Disjoint L4 scopes suppress per-item findings.
+	disjoint := Config{Rules: []Rule{
+		{Domains: []string{"a.test"}, Network: "udp", Ports: []string{"443"}, Action: "direct"},
+		{Domains: []string{"sub.a.test", "other.test"}, Network: "tcp", Ports: []string{"443"}, Action: "block"},
+	}}
+	if got := AnalyzeRuleShadowingWithDB(disjoint, nil); len(got) != 0 {
+		t.Fatalf("expected no finding for disjoint L4 transport, got %+v", got)
+	}
+
+	// Exact list name shadowing caught even when remote list file is unexpanded.
+	listShadow := Config{
+		Lists: []RuleList{{Name: "shared-ads", URL: "https://example.org/ads.txt", Kind: "domains"}},
+		Rules: []Rule{
+			{Lists: []string{"shared-ads"}, Action: "direct"},
+			{Lists: []string{"shared-ads"}, Domains: []string{"extra.test"}, Action: "block"},
+		},
+	}
+	got = AnalyzeRuleShadowingWithDB(listShadow, nil)
+	if len(got) != 1 || got[0].Scope != "item" || got[0].Item != "shared-ads" || got[0].ItemKind != "list" || got[0].OverlapPct != 100 {
+		t.Fatalf("expected list item shadowing finding, got %+v", got)
+	}
+}
+
+func TestShadowingHoistedOrderAndBarrierSafeToMove(t *testing.T) {
+	// Pure-L4 barrier strictly between earlier and later sets SafeToMove=false.
+	barrier := Config{Rules: []Rule{
+		{Domains: []string{"example.com"}, Action: "direct"},
+		{Network: "udp", Ports: []string{"50000-65535"}, Action: "zapret"},
+		{Domains: []string{"sub.example.com"}, Action: "block"},
+	}}
+	got := AnalyzeRuleShadowingWithDB(barrier, nil)
+	if len(got) != 1 || got[0].SafeToMove {
+		t.Fatalf("expected SafeToMove=false across pure-L4 barrier, got %+v", got)
+	}
+
+	// Proxy domain rule hoisted above IP rule in the same segment preserves relative
+	// domain order and relative IP order accurately.
+	hoisted := Config{Rules: []Rule{
+		{IPs: []string{"10.0.0.0/8"}, Action: "direct"},
+		{Domains: []string{"example.com"}, Action: "block"},
+		{IPs: []string{"10.1.0.0/16"}, Action: "block"},
+		{Domains: []string{"sub.example.com"}, Action: "proxy", NodeRef: "srv_11111111111111111111111111111111"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(hoisted, nil)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 findings (IP rule 3 by rule 1, domain rule 4 by rule 2), got %+v", got)
+	}
+	if got[0].RuleIndex != 2 || got[0].ShadowedBy != 0 || got[1].RuleIndex != 3 || got[1].ShadowedBy != 1 {
+		t.Fatalf("unexpected hoisted shadowing pairs: %+v", got)
+	}
+
+	// Moving a rule above another rule is unsafe if it would newly shadow an intermediate rule.
+	intermediate := Config{Rules: []Rule{
+		{Domains: []string{"alpha.test"}, Action: "direct"},
+		{Domains: []string{"sub.beta.test"}, Action: "direct"},
+		{Domains: []string{"sub.alpha.test", "beta.test"}, Action: "block"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(intermediate, nil)
+	if len(got) != 1 || got[0].Scope != "item" || got[0].Item != "sub.alpha.test" || got[0].SafeToMove {
+		t.Fatalf("expected SafeToMove=false when move shadows intermediate rule, got %+v", got)
+	}
+}
+
+func TestReadShadowingDraftLenient(t *testing.T) {
+	// Accepts incomplete rules and unknown fields without rejecting the draft.
+	draft := `{"unknown":true,"rules":[{"name":"Empty","domains":[],"action":"direct"},{"name":"Valid","domains":["example.com"],"action":"direct"},{"name":"Sub","domains":["sub.example.com"],"action":"block"}]}`
+	cfg, err := ReadShadowingDraft(strings.NewReader(draft))
+	if err != nil {
+		t.Fatalf("expected lenient draft parse to succeed, got %v", err)
+	}
+	got := AnalyzeRuleShadowingWithDB(cfg, nil)
+	if len(got) != 1 || got[0].RuleIndex != 2 || got[0].ShadowedBy != 1 {
+		t.Fatalf("unexpected draft shadowing result: %+v", got)
+	}
+	if _, err := ReadShadowingDraft(strings.NewReader(`[]`)); err == nil {
+		t.Fatal("expected non-object JSON draft to fail")
+	}
+}
+
+func TestShadowingRemoteListExpansion(t *testing.T) {
+	base := t.TempDir()
+	geoDir := filepath.Join(base, "geodata")
+	listsDir := filepath.Join(base, "lists")
+
+	pbDomain := func(typ uint64, val string) []byte {
+		return pbString(2, append(pbInt(1, typ), pbString(2, []byte(val))...))
+	}
+	site := pbString(1, append(pbString(1, []byte("VIDEO")), pbDomain(2, "video.example")...))
+	cidr := append(pbString(1, []byte{198, 51, 100, 0}), pbInt(2, 24)...)
+	ip := pbString(1, append(pbString(1, []byte("TEST")), pbString(2, cidr)...))
+	if err := InstallGeoFiles(geoDir, site, ip); err != nil {
+		t.Fatal(err)
+	}
+
+	domList := RuleList{Name: "my-domains", URL: "https://example.org/domains.txt", Kind: "domains"}
+	if _, _, err := InstallRuleListFile(listsDir, domList, []byte("video.example\n")); err != nil {
+		t.Fatal(err)
+	}
+	ipList := RuleList{Name: "my-ips", URL: "https://example.org/ips.txt", Kind: "ips"}
+	if _, _, err := InstallRuleListFile(listsDir, ipList, []byte("198.51.100.0/24\n")); err != nil {
+		t.Fatal(err)
+	}
+	missingList := RuleList{Name: "missing-list", URL: "https://example.org/missing.txt", Kind: "domains"}
+
+	// Domain list -> explicit domain & geosite:video
+	cfg := Config{
+		Lists: []RuleList{domList},
+		Rules: []Rule{
+			{Lists: []string{"my-domains"}, Action: "direct"},
+			{Domains: []string{"sub.video.example"}, Action: "block"},
+			{Sets: []string{"geosite:video"}, Action: "proxy", Node: "p/a"},
+		},
+	}
+	got := AnalyzeRuleShadowingWithAssets(cfg, geoDir, listsDir)
+	if len(got) != 2 || got[0].RuleIndex != 1 || got[0].ShadowedBy != 0 || got[1].RuleIndex != 2 || got[1].ShadowedBy != 0 {
+		t.Fatalf("expected domain list to shadow explicit domain and geosite, got %+v", got)
+	}
+
+	// geosite:video / explicit domain -> domain list (reverse direction)
+	cfg = Config{
+		Lists: []RuleList{domList},
+		Rules: []Rule{
+			{Sets: []string{"geosite:video"}, Action: "proxy", Node: "p/a"},
+			{Lists: []string{"my-domains"}, Action: "block"},
+		},
+	}
+	got = AnalyzeRuleShadowingWithAssets(cfg, geoDir, listsDir)
+	if len(got) != 1 || got[0].RuleIndex != 1 || got[0].ShadowedBy != 0 || got[0].OverlapPct != 100 {
+		t.Fatalf("expected geosite to shadow domain list, got %+v", got)
+	}
+
+	// IP list -> explicit CIDR & geoip:test
+	cfg = Config{
+		Lists: []RuleList{ipList},
+		Rules: []Rule{
+			{Lists: []string{"my-ips"}, Action: "direct"},
+			{IPs: []string{"198.51.100.42"}, Action: "block"},
+			{Sets: []string{"geoip:test"}, Action: "proxy", Node: "p/a"},
+		},
+	}
+	got = AnalyzeRuleShadowingWithAssets(cfg, geoDir, listsDir)
+	if len(got) != 2 || got[0].RuleIndex != 1 || got[0].ShadowedBy != 0 || got[1].RuleIndex != 2 || got[1].ShadowedBy != 0 {
+		t.Fatalf("expected IP list to shadow explicit IP and geoip, got %+v", got)
+	}
+
+	// geoip:test -> IP list (reverse direction)
+	cfg = Config{
+		Lists: []RuleList{ipList},
+		Rules: []Rule{
+			{Sets: []string{"geoip:test"}, Action: "proxy", Node: "p/a"},
+			{Lists: []string{"my-ips"}, Action: "block"},
+		},
+	}
+	got = AnalyzeRuleShadowingWithAssets(cfg, geoDir, listsDir)
+	if len(got) != 1 || got[0].RuleIndex != 1 || got[0].ShadowedBy != 0 || got[0].OverlapPct != 100 {
+		t.Fatalf("expected geoip to shadow IP list, got %+v", got)
+	}
+
+	// Missing list file falls back gracefully to exact list-name matching.
+	cfg = Config{
+		Lists: []RuleList{missingList},
+		Rules: []Rule{
+			{Lists: []string{"missing-list"}, Action: "direct"},
+			{Lists: []string{"missing-list"}, Domains: []string{"extra.example"}, Action: "block"},
+		},
+	}
+	got = AnalyzeRuleShadowingWithAssets(cfg, geoDir, listsDir)
+	if len(got) != 1 || got[0].Scope != "item" || got[0].Item != "missing-list" || got[0].ItemKind != "list" {
+		t.Fatalf("expected graceful fallback to exact list-name matching, got %+v", got)
 	}
 }

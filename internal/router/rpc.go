@@ -32,7 +32,7 @@ var signature = map[string]any{
 	"save":      map[string]any{"config": map[string]any{}, "nodes": []any{}, "revision": ""},
 	"import":    map[string]any{"content": ""},
 	"addsource": map[string]any{"content": "", "revision": "", "options": map[string]any{}},
-	"check":     map[string]any{}, "validate": map[string]any{"config": map[string]any{}}, "nodes": map[string]any{},
+	"check":     map[string]any{}, "validate": map[string]any{"config": map[string]any{}, "mode": ""}, "nodes": map[string]any{},
 	"probe":      map[string]any{"refs": []any{}, "mode": "", "url": ""},
 	"zaprettune": map[string]any{"action": "", "wan": "", "targets": []any{}, "protocols": []any{}, "revision": "", "job": "", "strategy": ""},
 	"identity":   map[string]any{},
@@ -245,6 +245,20 @@ func (b backend) call(ctx context.Context, method string, r request) (any, error
 	case "addsource":
 		return b.addSource(ctx, r)
 	case "validate":
+		if r.Mode == "shadowing" {
+			c, err := core.ReadShadowingDraft(bytes.NewReader(r.Config))
+			if err != nil {
+				return nil, err
+			}
+			result := map[string]any{"ok": true, "priority": "first-match"}
+			if shadowing := core.AnalyzeRuleShadowingWithAssets(c, b.geoRoot(), b.listsRoot()); len(shadowing) > 0 {
+				result["shadowing"] = shadowing
+			}
+			return result, nil
+		}
+		if r.Mode != "" {
+			return nil, errors.New("Unknown validation mode")
+		}
 		c, err := core.ReadConfig(bytes.NewReader(r.Config))
 		if err != nil {
 			return nil, err
@@ -253,7 +267,7 @@ func (b backend) call(ctx context.Context, method string, r request) (any, error
 			return nil, err
 		}
 		result := map[string]any{"ok": true, "priority": "first-match"}
-		if shadowing := core.AnalyzeRuleShadowing(c, b.geoRoot()); len(shadowing) > 0 {
+		if shadowing := core.AnalyzeRuleShadowingWithAssets(c, b.geoRoot(), b.listsRoot()); len(shadowing) > 0 {
 			result["shadowing"] = shadowing
 		}
 		return result, nil
@@ -527,11 +541,18 @@ func (b backend) prepareSteps(ctx context.Context, c core.Config, nodes []core.N
 			if warning := plan.IPOnDemandRisk.Warning(plan.Transparent); warning != "" {
 				notes = append(notes, warning)
 				escalate = true
-			} else if note := plan.DNSUpstreamNote(); note != "" {
+			} else if state, note := plan.DNSUpstreamStatus(); note != "" {
 				notes = append(notes, note)
+				if state == "warning" {
+					escalate = true
+				}
+			}
+			if dohWarning := plan.EncryptedDNSWarning(); dohWarning != "" {
+				notes = append(notes, dohWarning)
+				escalate = true
 			}
 		}
-		if shadowing := core.AnalyzeRuleShadowing(c, b.geoRoot()); len(shadowing) > 0 {
+		if shadowing := core.AnalyzeRuleShadowingWithAssets(c, b.geoRoot(), b.listsRoot()); len(shadowing) > 0 {
 			report.Shadowing = shadowing
 			summary, hasWarning := summarizeShadowing(shadowing)
 			if summary != "" {

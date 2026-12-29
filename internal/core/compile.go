@@ -158,6 +158,8 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 	hosts := []string{}
 	zapretIPs := []string{}
 	hasIPRules := false
+	hasDomainRules := false
+	hasProxyOrBlockDomainRules := false
 	applyL4 := func(entry map[string]any, network, port string) {
 		if network != "" {
 			entry["network"] = network
@@ -220,6 +222,12 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 		skipInline := false
 		if len(ips) > 0 {
 			hasIPRules = true
+		}
+		if len(domains) > 0 {
+			hasDomainRules = true
+			if r.Action == "proxy" || r.Action == "block" {
+				hasProxyOrBlockDomainRules = true
+			}
 		}
 		key, target := "outboundTag", r.Action
 		if r.Action == "proxy" && len(r.NodeRefs) > 1 {
@@ -598,7 +606,7 @@ func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artif
 	hasLegacyZapret := len(hosts)+len(zapretIPs) > 0
 	zapret := profileCount > 0
 	nft, input := networkNFTWithPlan(c, zapretNFTPlan{enabled: zapret, hasLegacy: hasLegacyZapret, profilePorts: profilePorts})
-	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, HasIPRules: hasIPRules, IPOnDemandRisk: ipOnDemandRisk, AutoUpdate: c.Updates.Auto, UpdateCheckHours: c.Updates.IntervalHours, GeoAutoUpdate: c.Geodata.AutoUpdate, GeoUpdateHours: c.Geodata.IntervalHours, RuleListsAutoUpdate: HasAutoUpdateRuleLists(c)})
+	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, HasIPRules: hasIPRules, HasDomainRules: hasDomainRules, HasProxyOrBlockDomainRules: hasProxyOrBlockDomainRules, IPOnDemandRisk: ipOnDemandRisk, AutoUpdate: c.Updates.Auto, UpdateCheckHours: c.Updates.IntervalHours, GeoAutoUpdate: c.Geodata.AutoUpdate, GeoUpdateHours: c.Geodata.IntervalHours, RuleListsAutoUpdate: HasAutoUpdateRuleLists(c)})
 	if err != nil {
 		return Artifacts{}, err
 	}
