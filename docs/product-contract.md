@@ -47,6 +47,15 @@ in both Xray (`domain:`) and Zapret hostlists; ASCII/punycode supported.
 IP/CIDR is normalized for IPv4/IPv6. Nested and repeated domains are allowed: a
 broad early rule may intentionally shadow a later one. In LuCI, arrows reorder
 rules.
+During `validate` RPC and configuration diagnostics (`check`), Nadkop performs a
+non-blocking rule shadowing analysis (capped at 32 findings, without secrets or URLs):
+a narrower rule above a broader rule (such as `geosite:youtube@ads` block above
+`geosite:youtube` proxy) is treated as an intentional exception and emits nothing;
+a broader earlier rule covering at least 80% of a later rule's targets (domain suffix,
+exact `full:`, geosite set expansion when geodata is loaded, or IPv4/IPv6 prefix)
+with covering L4 transport emits a `warning` when their action or server selection
+differs, or an `info` duplicate notice when they match. Shadowing notices never
+fail validation or block save/apply.
 
 `direct` uses a direct connection, `block` blocks, `proxy` uses
 the selected server or group. `zapret` uses a separate freedom outbound with

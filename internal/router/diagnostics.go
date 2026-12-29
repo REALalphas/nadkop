@@ -23,10 +23,11 @@ type diagnosticStep struct {
 }
 
 type diagnosticReport struct {
-	OK        bool             `json:"ok"`
-	NodeCount int              `json:"nodeCount"`
-	Steps     []diagnosticStep `json:"steps"`
-	Error     string           `json:"error,omitempty"`
+	OK        bool                    `json:"ok"`
+	NodeCount int                     `json:"nodeCount"`
+	Steps     []diagnosticStep        `json:"steps"`
+	Shadowing []core.ShadowingFinding `json:"shadowing,omitempty"`
+	Error     string                  `json:"error,omitempty"`
 }
 
 func (r *diagnosticReport) step(id, detail string, fn func() error) error {
@@ -62,6 +63,17 @@ func (r *diagnosticReport) skip(id, detail string) {
 	}
 }
 
+func (r *diagnosticReport) detail(id, detail string) {
+	if r == nil {
+		return
+	}
+	for i := range r.Steps {
+		if r.Steps[i].ID == id {
+			r.Steps[i].Detail = detail
+		}
+	}
+}
+
 func (r *diagnosticReport) warn(id, detail string) {
 	if r == nil {
 		return
@@ -73,15 +85,30 @@ func (r *diagnosticReport) warn(id, detail string) {
 	}
 }
 
-func (r *diagnosticReport) detail(id, detail string) {
-	if r == nil {
-		return
+func summarizeShadowing(findings []core.ShadowingFinding) (summary string, hasWarning bool) {
+	if len(findings) == 0 {
+		return "", false
 	}
-	for i := range r.Steps {
-		if r.Steps[i].ID == id {
-			r.Steps[i].Detail = detail
+	warnCount, infoCount := 0, 0
+	first := findings[0]
+	for _, f := range findings {
+		if f.Severity == "warning" {
+			if !hasWarning {
+				first = f
+			}
+			hasWarning = true
+			warnCount++
+		} else {
+			infoCount++
 		}
 	}
+	if hasWarning {
+		if infoCount > 0 {
+			return fmt.Sprintf("Rule shadowing: %d warning(s), %d redundant rule(s). %s", warnCount, infoCount, first.Message), true
+		}
+		return fmt.Sprintf("Rule shadowing: %d warning(s). %s", warnCount, first.Message), true
+	}
+	return fmt.Sprintf("Rule shadowing: %d redundant rule(s). %s", infoCount, first.Message), false
 }
 
 // Each result is tied to an executed check. Failures keep earlier results and

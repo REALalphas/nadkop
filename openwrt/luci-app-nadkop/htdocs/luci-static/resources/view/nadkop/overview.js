@@ -112,6 +112,7 @@ return view.extend({
   config.sources.forEach(function(s) { s._headers = JSON.stringify(s.headers || {}, null, 2); });
   var statusBox = E('small', { role: 'status' }), sourceBox = E('div'), ruleBox = E('div', { 'class': 'nk-rule-list' });
   var diagnosticBox = E('div', { 'class': 'nk-diagnostics', 'aria-live': 'polite' });
+  var shadowingBox = E('div', { 'class': 'nk-shadowing', 'aria-live': 'polite', hidden: '' });
   var runtimeBox = E('ul', { 'class':'nk-runtime-checks', 'aria-live':'polite' });
   var serviceControls = E('div', { 'class': 'nk-toolbar' }), serviceInfo = E('div');
   var poolList = E('div', { 'class': 'nk-picker-list' });
@@ -157,7 +158,7 @@ return view.extend({
    ])]);
   });
   resetButton.disabled = true;
-  function changed() { editRevision++;draftState(true);dirty.textContent = 'Unsaved';paintActionCompatibility();if(validationAttempted)paintRuleErrors(); }
+  function changed() { editRevision++;draftState(true);dirty.textContent = 'Unsaved';shadowingBox.hidden=true;domReplace(shadowingBox,[]);paintActionCompatibility();if(validationAttempted)paintRuleErrors(); }
   function confirmDelete(title, apply) {
    ui.showModal(title, [E('p', {}, ['Remove from the configuration?']), E('div', { 'class':'right' }, [
     E('button', { type:'button', 'class':'cbi-button cbi-button-neutral', click:function() { ui.hideModal(); } }, ['Cancel']),
@@ -462,7 +463,8 @@ return view.extend({
     var nodes = JSON.parse(nodesText);
     if (!Array.isArray(nodes)) throw new Error('Local nodes must be a JSON array');
     var phase = 'validate';
-    return checked(api.validate(clean)).then(function() {
+    return checked(api.validate(clean)).then(function(validation) {
+     renderShadowing(validation && validation.shadowing);
      phase = 'save';
      return checked(api.save(clean,nodes,revision)).then(function(result) {
       if (!result || typeof result.revision !== 'string' || !result.revision) throw new Error('Save not confirmed: missing configuration revision.');
@@ -526,9 +528,33 @@ return view.extend({
    change: submitSource, blur: submitSource,
    keydown: function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); submitSource(); } }
   });
+  function shadowingList(items) {
+   if (!Array.isArray(items) || !items.length) return null;
+   var hasWarning = items.some(function(f) { return f && f.severity === 'warning'; });
+   return E('div', { 'class': 'nk-shadowing', 'data-severity': hasWarning ? 'warning' : 'info' }, [
+    E('strong', {}, [hasWarning ? 'Rule shadowing warnings' : 'Redundant rules']),
+    E('ul', {}, items.map(function(f) {
+     var sev = f && f.severity === 'warning' ? 'warning' : 'info';
+     return E('li', { 'data-severity': sev }, [f && f.message || '']);
+    }))
+   ]);
+  }
+  function renderShadowing(items) {
+   var section = shadowingList(items);
+   if (!section) {
+    shadowingBox.hidden = true;
+    shadowingBox.removeAttribute('data-severity');
+    domReplace(shadowingBox, []);
+    return;
+   }
+   shadowingBox.setAttribute('data-severity', section.getAttribute('data-severity'));
+   domReplace(shadowingBox, Array.prototype.slice.call(section.childNodes));
+   shadowingBox.hidden = false;
+  }
   function renderDiagnostics(result) {
    var labels = { ok: 'Done', error: 'Error', warning: 'Warning', skipped: 'Skipped', pending: 'Pending' };
-   domReplace(diagnosticBox, [E('p', { role: 'status' }, [result.ok ? 'Check passed' + ((result.steps || []).some(function(s) { return s.state === 'warning'; }) ? ' with warnings' : '') : 'Check failed']),
+   var shadowSection = shadowingList(result.shadowing);
+   var children = [E('p', { role: 'status' }, [result.ok ? 'Check passed' + ((result.steps || []).some(function(s) { return s.state === 'warning'; }) ? ' with warnings' : '') : 'Check failed']),
     E('ol', { 'class': 'nk-diagnostic-steps' }, (result.steps || []).map(function(step) {
      var row = E('details', { 'data-step': step.id, 'data-state': step.state }, [
       E('summary', {}, [(step.title==='Xray'?'Xray (VPN)':step.title) + ' · ' + (labels[step.state] || step.state)]),
@@ -536,7 +562,9 @@ return view.extend({
      ]);
      row.open = step.state === 'error' || step.state === 'warning';
      return E('li', {}, [row]);
-    }))]);
+    }))];
+   if (shadowSection) children.push(shadowSection);
+   domReplace(diagnosticBox, children);
   }
   function diagnose() {
    return task(function() {
@@ -1481,7 +1509,7 @@ return view.extend({
   ]);
   importEditor.setAttribute('placeholder', 'JSON, node links, or base64');
   var tabs = [
-   ['rules', 'Rules', [E('p',{'class':'nk-rule-priority'},['When conditions match, the first rule from the top applies.']),E('div', { 'class': 'nk-workspace' }, [
+   ['rules', 'Rules', [E('p',{'class':'nk-rule-priority'},['When conditions match, the first rule from the top applies.']),shadowingBox,E('div', { 'class': 'nk-workspace' }, [
     E('div', { 'class': 'nk-rule-list' }, [ruleBox, button('Add rule', function() {
      var rule = { domains: [], action: 'direct' };
      config.rules.push(rule); ruleView(rule).collapsed = false; selectedRule = config.rules.length - 1; changed(); rules(); renderPool();
