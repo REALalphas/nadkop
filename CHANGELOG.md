@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-29 — core 0.5.0-r1, LuCI 0.5.0-r1
+
+### Routing, L4/L7 rules and Zapret isolation
+
+- Add universal L4/L7 rule matching (`network`, `ports`, `zapretL7`, and `zapretUdpArgs`) with `(domains OR ips OR sets OR lists) AND transport` semantics, pure-L4 rule support, and LuCI transport controls with ping hints and probe presets.
+- Hoist domain matches from the first IP rule through the last `proxy` domain rule ahead of IP/`geoip:*`/`mixed:*` matches under `IPOnDemand` while preserving relative order and never hoisting across pure-L4 barrier rules; emit an `IPOnDemandRisk` warning when a barrier prevents hoisting.
+- Isolate Zapret `nfqws` traffic using `ZapretMark` (`0x10000000`), compile pure-L4/L7 Zapret rules through `__nadkop:zapret`, order `nfqws` profiles deterministically (L7 → `--hostlist` → `--ipset` → L4-only), and update `nadkop.init` to start `nfqws` whenever `@.zapret == "true"`.
+
+### DNS leak hardening and remote rule lists
+
+- Harden transparent DNS leak protection under the kill switch by returning external DoT/DoQ (port 853) from `prerouting` and rejecting it in `forward_guard` (after private and `bypass_v4`/`bypass_v6` named-set returns, without `reject` in `prerouting`).
+- Add optional literal-IP encrypted DNS upstream URL support (`transparent.dnsUpstreamURL`, `https+local://` and `tls+local://`) with fail-closed diagnostics and a non-intrusive hint when IP rules use default `127.0.0.1` DNS.
+- Add opt-in public DoH resolver blocking (`transparent.blockEncryptedDNS`, disabled by default and never forced by `killSwitch`).
+- Add reusable remote rule lists (`lists` config entries and `rule.lists` matcher) with SSRF-protected direct-IP HTTPS downloads, atomic `0600` storage under `<config-dir>/lists/`, backup retention (`nadkop.keep`), manual refresh via `updategeo` (`action: "lists"`), scheduled auto-updates, and guards keeping unexpanded lists from compiling as pure-L4 wildcards or triggering Zapret UDP-only handling.
+
+### Geodata and diagnostics
+
+- Add non-blocking rule shadowing diagnostics in `validate` RPC, configuration check, and LuCI (reverse-label domain trie, IPv4/IPv6 CIDR containment, L4 transport awareness, partial handling for unexpanded remote lists, capped at 32 findings without secrets or URLs).
+- Add geodata set previews (`geodata` RPC `set`/`query`/`offset`/`limit`), update status metadata, and scheduled geodatabase auto-updates with `updategeo` timeout raised to 75 seconds; keep `Loyalsoldier/v2ray-rules-dat` as the default geodatabase.
+
 ## 2026-12-29 — core 0.4.0-r1, LuCI 0.4.0-r1
 
 ### Self-updates and distribution
