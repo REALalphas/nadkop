@@ -319,7 +319,24 @@ func buildShadowSlots(activeRules []Rule, ruleTargets []compiledTargets) ([]shad
 		t := ruleTargets[i]
 		hasD := len(t.domains) > 0 || len(t.opaqueD) > 0
 		hasI := len(t.ips) > 0 || len(t.opaqueI) > 0
-		isL4 := !hasD && !hasI && len(r.Lists) == 0 && (r.Network != "" || len(r.Ports) > 0)
+		skipInline := false
+		if r.Action == "zapret" && !hasD && !hasI && len(r.Lists) == 0 && len(r.ZapretL7) > 0 {
+			dlTCP, dlUDP := domainlessL7Protocols(r.ZapretL7, r.Network)
+			if len(dlTCP) > 0 || len(dlUDP) > 0 {
+				allowTCP := r.Network == "" || strings.Contains(r.Network, "tcp")
+				hasDomainBearingTCP := false
+				for _, proto := range r.ZapretL7 {
+					if allowedZapretL7[proto] == "tcp" && !domainlessZapretL7[proto] {
+						hasDomainBearingTCP = true
+						break
+					}
+				}
+				if !(allowTCP && hasDomainBearingTCP) {
+					skipInline = true
+				}
+			}
+		}
+		isL4 := !skipInline && !hasD && !hasI && len(r.Lists) == 0 && (r.Network != "" || len(r.Ports) > 0)
 		pureL4[i] = isL4
 		if !hasD && !hasI && !isL4 {
 			continue
