@@ -31,15 +31,16 @@ var (
 )
 
 type TransparentSettings struct {
-	Enabled        bool     `json:"enabled"`
-	Interfaces     []string `json:"interfaces,omitempty"`
-	Port           int      `json:"port,omitempty"`
-	DNSPort        int      `json:"dnsPort,omitempty"`
-	DNSUpstream    string   `json:"dnsUpstream,omitempty"`
-	DNSUpstreamURL string   `json:"dnsUpstreamURL,omitempty"`
-	IPv6           bool     `json:"ipv6"`
-	KillSwitch     *bool    `json:"killSwitch,omitempty"`
-	Bypass         []string `json:"bypass,omitempty"`
+	Enabled           bool     `json:"enabled"`
+	Interfaces        []string `json:"interfaces,omitempty"`
+	Port              int      `json:"port,omitempty"`
+	DNSPort           int      `json:"dnsPort,omitempty"`
+	DNSUpstream       string   `json:"dnsUpstream,omitempty"`
+	DNSUpstreamURL    string   `json:"dnsUpstreamURL,omitempty"`
+	IPv6              bool     `json:"ipv6"`
+	KillSwitch        *bool    `json:"killSwitch,omitempty"`
+	BlockEncryptedDNS bool     `json:"blockEncryptedDNS,omitempty"`
+	Bypass            []string `json:"bypass,omitempty"`
 }
 
 func (t TransparentSettings) KillSwitchEnabled() bool {
@@ -59,6 +60,7 @@ type RuntimeSettings struct {
 	UpdateCheckHours    int                 `json:"updateCheckHours,omitempty"`
 	GeoAutoUpdate       bool                `json:"geoAutoUpdate,omitempty"`
 	GeoUpdateHours      int                 `json:"geoUpdateHours,omitempty"`
+	RuleListsAutoUpdate bool                `json:"ruleListsAutoUpdate,omitempty"`
 }
 
 type IPOnDemandRisk struct {
@@ -263,6 +265,39 @@ func (c *Config) normalizeNetwork() error {
 	return nil
 }
 
+var publicDoHDomains = []string{
+	"domain:dns.google",
+	"domain:cloudflare-dns.com",
+	"domain:mozilla.cloudflare-dns.com",
+	"domain:dns.quad9.net",
+	"domain:doh.opendns.com",
+	"domain:dns.adguard-dns.com",
+	"domain:dns.nextdns.io",
+	"domain:doh.sb",
+}
+
+var publicDoHIPv4 = []string{
+	"8.8.8.8",
+	"8.8.4.4",
+	"1.1.1.1",
+	"1.0.0.1",
+	"9.9.9.9",
+	"149.112.112.112",
+	"208.67.222.222",
+	"208.67.220.220",
+}
+
+var publicDoHIPv6 = []string{
+	"2001:4860:4860::8888",
+	"2001:4860:4860::8844",
+	"2606:4700:4700::1111",
+	"2606:4700:4700::1001",
+	"2620:fe::fe",
+	"2620:fe::9",
+	"2620:119:35::35",
+	"2620:119:53::53",
+}
+
 // FakeDNS is used only for intercepted client queries. Xray's ordinary IP
 // lookups skip FakeDNS, so earlier CIDR rules see real addresses (IPOnDemand).
 func addTransparent(config map[string]any, c Config) {
@@ -290,10 +325,25 @@ func addTransparent(config map[string]any, c Config) {
 	}
 	config["outbounds"] = append(config["outbounds"].([]any), map[string]any{"tag": "__nadkop:dns", "protocol": "dns", "settings": dnsSettings})
 	routing := config["routing"].(map[string]any)
-	rules := append([]any{
+	prefix := []any{
 		map[string]any{"type": "field", "inboundTag": []string{"__nadkop:dns-in"}, "outboundTag": "__nadkop:dns"},
 		map[string]any{"type": "field", "inboundTag": []string{"__nadkop:dns-upstream"}, "outboundTag": "direct"},
-	}, routing["rules"].([]any)...)
+	}
+	// Opt-in only (never implied by killSwitch): block well-known public DoH
+	// resolver domains above user rules, and literal resolver IPs after user
+	// domain/proxy rules so normal port-53 DNS and IPOnDemand safety remain intact.
+	if t.BlockEncryptedDNS {
+		domains := append([]string{}, publicDoHDomains...)
+		prefix = append(prefix, map[string]any{"type": "field", "domain": domains, "outboundTag": "block"})
+	}
+	rules := append(prefix, routing["rules"].([]any)...)
+	if t.BlockEncryptedDNS {
+		dohIPs := append([]string{}, publicDoHIPv4...)
+		if t.IPv6 {
+			dohIPs = append(dohIPs, publicDoHIPv6...)
+		}
+		rules = append(rules, map[string]any{"type": "field", "ip": dohIPs, "outboundTag": "block"})
+	}
 	pools := []any{map[string]any{"ipPool": fakeDNSPoolV4, "poolSize": 65535}}
 	fakeIPs := []string{fakeDNSPoolV4}
 	strategy := "UseIPv4"

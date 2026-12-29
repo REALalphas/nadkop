@@ -137,5 +137,12 @@ func (b backend) runtimeChecks(ctx context.Context, run commandRunner, instances
 			add("runtime-self-update", "Software auto-updates", "error", "Software auto-updates are enabled, but the updater process is not running. Restart the service.")
 		}
 	}
+	if err == nil && plan.RuleListsAutoUpdate {
+		if running("updater") {
+			add("runtime-lists-updater", "Remote list updates", "ok", "Automatic remote rule list updates are enabled.")
+		} else {
+			add("runtime-lists-updater", "Remote list updates", "error", "Remote list auto-updates are enabled, but the updater process is not running. Restart the service.")
+		}
+	}
 	return checks
 }

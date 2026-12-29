@@ -28,7 +28,7 @@ const runPath = "/var/run/nadkop"
 const limit = 4 << 20
 
 var signature = map[string]any{
-	"get": map[string]any{}, "status": map[string]any{}, "geodata": map[string]any{"set": "", "query": "", "offset": 0, "limit": 0}, "updategeo": map[string]any{"geodata": map[string]any{}},
+	"get": map[string]any{}, "status": map[string]any{}, "geodata": map[string]any{"set": "", "query": "", "offset": 0, "limit": 0}, "updategeo": map[string]any{"geodata": map[string]any{}, "action": ""},
 	"save":      map[string]any{"config": map[string]any{}, "nodes": []any{}, "revision": ""},
 	"import":    map[string]any{"content": ""},
 	"addsource": map[string]any{"content": "", "revision": "", "options": map[string]any{}},
@@ -182,6 +182,12 @@ func (b backend) call(ctx context.Context, method string, r request) (any, error
 		}
 		return b.geoCatalogue(), nil
 	case "updategeo":
+		if r.Action == "lists" {
+			return b.updateLists(ctx)
+		}
+		if r.Action != "" && r.Action != "geodata" {
+			return nil, errors.New("Unknown geodata action")
+		}
 		return b.updateGeo(ctx, r.Geodata)
 	case "identity":
 		id, err := core.DeviceID(filepath.Join(filepath.Dir(b.config), "hwid"))

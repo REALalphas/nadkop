@@ -316,4 +316,12 @@ func TestShadowingCapAndDisabledConditions(t *testing.T) {
 	if got := AnalyzeRuleShadowingWithDB(disabled, nil); len(got) != 0 {
 		t.Fatalf("expected disabled condition to produce no finding, got %+v", got)
 	}
+
+	withLists := Config{Rules: []Rule{
+		{Domains: []string{"example.com"}, Action: "direct"},
+		{Domains: []string{"sub.example.com"}, Lists: []string{"custom-list"}, Action: "block"},
+	}}
+	if got := AnalyzeRuleShadowingWithDB(withLists, nil); len(got) != 0 {
+		t.Fatalf("expected unexpanded remote list rule to avoid false-positive shadowing, got %+v", got)
+	}
 }

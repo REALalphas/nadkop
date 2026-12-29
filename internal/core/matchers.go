@@ -48,6 +48,10 @@ func ruleMatches(rule Rule, db *GeoDatabase) (domains, ips []string, err error) 
 }
 
 func ruleMatchesWith(rule Rule, expand func(string) ([]string, []string, error)) (domains, ips []string, err error) {
+	return ruleMatchesWithLists(rule, expand, nil)
+}
+
+func ruleMatchesWithLists(rule Rule, expand func(string) ([]string, []string, error), expandList func(string) ([]string, []string, error)) (domains, ips []string, err error) {
 	rule = rule.Active()
 	for _, domain := range rule.Domains {
 		domains = append(domains, "domain:"+domain)
@@ -61,9 +65,63 @@ func ruleMatchesWith(rule Rule, expand func(string) ([]string, []string, error))
 		domains = append(domains, d...)
 		ips = append(ips, ip...)
 	}
+	for _, name := range rule.Lists {
+		if expandList == nil {
+			return nil, nil, fmt.Errorf("rule list %q is not loaded", name)
+		}
+		d, ip, e := expandList(name)
+		if e != nil {
+			return nil, nil, e
+		}
+		domains = append(domains, d...)
+		ips = append(ips, ip...)
+	}
 	domains = uniqueStrings(domains)
 	ips = uniqueStrings(ips)
 	return
+}
+
+// compileListExpander reads each referenced rule list file at most once per compilation.
+func compileListExpander(lists []RuleList, listsDir string, rules []Rule) func(string) ([]string, []string, error) {
+	defs := map[string]RuleList{}
+	for _, list := range lists {
+		defs[list.Name] = list
+	}
+	remaining := map[string]int{}
+	for _, rule := range rules {
+		for _, name := range rule.Active().Lists {
+			remaining[name]++
+		}
+	}
+	type expansion struct{ domains, ips []string }
+	cache := map[string]expansion{}
+	return func(name string) ([]string, []string, error) {
+		list, ok := defs[name]
+		if !ok {
+			return nil, nil, fmt.Errorf("unknown rule list %q", name)
+		}
+		remaining[name]--
+		if result, ok := cache[name]; ok {
+			if remaining[name] == 0 {
+				delete(cache, name)
+			}
+			return result.domains, result.ips, nil
+		}
+		entries, _, err := ReadRuleListFile(listsDir, list)
+		if err != nil {
+			return nil, nil, err
+		}
+		var d, ip []string
+		if list.Kind == "domains" {
+			d = entries
+		} else {
+			ip = entries
+		}
+		if remaining[name] > 0 {
+			cache[name] = expansion{d, ip}
+		}
+		return d, ip, nil
+	}
 }
 
 // Results are private to one compilation and only retained while a selector

@@ -195,3 +195,8 @@ html:has(.nk-app){scrollbar-gutter:stable}
  .nk-app .nk-rule-head:has(:focus-visible) .nk-rule-header-actions>button,
  .nk-app .nk-rule-head:has(.nk-rule-name:focus) .nk-rule-header-actions>button{opacity:1;pointer-events:auto}
 }
+
+.nk-app .nk-list-settings{display:grid;gap:1em;min-width:0}
+.nk-app .nk-list-item{min-width:0;margin:0}
+.nk-app .nk-list-item input[type=url]{display:block;width:100%;min-width:0;max-width:100%;box-sizing:border-box}
+.nk-app .nk-list-status{display:block;margin:.25em 0 .5em;overflow-wrap:anywhere}

@@ -25,6 +25,7 @@ func Updater(ctx context.Context) error {
 	b := backend{configPath, nodesPath, runPath}
 	started := time.Now()
 	last := started
+	lastListAttempt := map[string]time.Time{}
 	lastAutoCheck := time.Unix(b.readSelfUpdateState().LastCheckAt, 0)
 	lastGeoUpdate := b.lastGeoUpdateTime()
 	ticker := time.NewTicker(time.Minute)
@@ -59,6 +60,22 @@ func Updater(ctx context.Context) error {
 				}
 				cancel()
 			}
+			if due := listsDueForUpdate(c.Lists, lastListAttempt, now); len(due) > 0 {
+				listCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+				changed, err := b.updateRuleLists(listCtx, c, due, lastListAttempt, now, core.UpdateRuleList)
+				cancel()
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "nadkop: automatic rule list update failed:", err)
+				}
+				if changed {
+					refreshCtx, refreshCancel := context.WithTimeout(ctx, 90*time.Second)
+					err = b.updateOnce(refreshCtx, b.refresh)
+					refreshCancel()
+					if err != nil {
+						fmt.Fprintln(os.Stderr, "nadkop: automatic refresh after rule list update failed; inspect service status and configuration diagnostics")
+					}
+				}
+			}
 			// Give a freshly booted router time to bring up WAN/DNS/NTP before checking for releases.
 			if c.Updates.Auto && now.Sub(started) >= 5*time.Minute && now.Sub(lastAutoCheck) >= core.UpdateInterval(c) {
 				lastAutoCheck = now
@@ -77,6 +94,50 @@ func Updater(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+const listRetryInterval = 15 * time.Minute
+
+func listsDueForUpdate(lists []core.RuleList, lastAttempt map[string]time.Time, now time.Time) []core.RuleList {
+	var due []core.RuleList
+	for _, list := range lists {
+		if !list.AutoUpdate {
+			continue
+		}
+		last, seen := lastAttempt[list.Name]
+		if !seen || !now.Before(last) {
+			if !seen || now.Sub(last) >= core.RuleListInterval(list) {
+				due = append(due, list)
+			}
+		}
+	}
+	return due
+}
+
+func (b backend) updateRuleLists(
+	ctx context.Context,
+	c core.Config,
+	due []core.RuleList,
+	lastAttempt map[string]time.Time,
+	now time.Time,
+	updateFn func(context.Context, core.Config, string, core.RuleList) (bool, error),
+) (bool, error) {
+	anyChanged := false
+	var firstErr error
+	for _, list := range due {
+		changed, err := updateFn(ctx, c, b.listsRoot(), list)
+		if err != nil {
+			// Retry failed updates after a shorter cooldown while preserving the interval on success.
+			lastAttempt[list.Name] = now.Add(listRetryInterval - core.RuleListInterval(list))
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		lastAttempt[list.Name] = now
+		anyChanged = anyChanged || changed
+	}
+	return anyChanged, firstErr
 }
 
 func (b backend) refresh(ctx context.Context) error {

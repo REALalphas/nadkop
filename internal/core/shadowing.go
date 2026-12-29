@@ -467,6 +467,9 @@ func collectRuleTargets(r Rule, expand func(string) ([]string, []string, error))
 			addIP(raw)
 		}
 	}
+	if len(r.Lists) > 0 {
+		out.partial = true
+	}
 	return out
 }
 

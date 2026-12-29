@@ -39,6 +39,7 @@ type Rule struct {
 	Name       string             `json:"name,omitempty"`
 	IPs        []string           `json:"ips,omitempty"`
 	Sets       []string           `json:"sets,omitempty"`
+	Lists      []string           `json:"lists,omitempty"`
 	Domains    []string           `json:"domains"`
 	Network    string             `json:"network,omitempty"`
 	Ports      []string           `json:"ports,omitempty"`
@@ -61,6 +62,7 @@ type Config struct {
 	UpdateIntervalHours int                 `json:"updateIntervalHours,omitempty"`
 	Updates             UpdateSettings      `json:"updates,omitempty"`
 	Geodata             GeoSettings         `json:"geodata,omitempty"`
+	Lists               []RuleList          `json:"lists,omitempty"`
 	Sources             []Source            `json:"sources"`
 	Rules               []Rule              `json:"rules"`
 	Default             string              `json:"default"`
@@ -174,14 +176,36 @@ func ReadConfig(r io.Reader) (Config, error) {
 			return c, fmt.Errorf("geodata URL must be HTTPS")
 		}
 	}
+	if len(c.Lists) > MaxRuleLists {
+		return c, fmt.Errorf("at most %d rule lists are supported", MaxRuleLists)
+	}
+	definedLists := map[string]RuleList{}
+	for _, list := range c.Lists {
+		if !validRuleListName(list.Name) {
+			return c, fmt.Errorf("invalid rule list name %q", list.Name)
+		}
+		if _, exists := definedLists[list.Name]; exists {
+			return c, fmt.Errorf("duplicate rule list name %q", list.Name)
+		}
+		if _, err := validateRuleListURLSyntax(list.URL); err != nil {
+			return c, fmt.Errorf("rule list %s: %w", list.Name, err)
+		}
+		if list.Kind != "domains" && list.Kind != "ips" {
+			return c, fmt.Errorf("rule list %s kind must be domains or ips", list.Name)
+		}
+		if list.IntervalHours < 0 || list.IntervalHours > 168 {
+			return c, fmt.Errorf("rule list %s intervalHours must be between 0 and 168", list.Name)
+		}
+		definedLists[list.Name] = list
+	}
 	hasZapret := false
 	needsZapretArgs := false
 	multiGroups := 0
 	groupRefs := map[string]bool{}
 	for i := range c.Rules {
 		stored := &c.Rules[i]
-		if len(stored.Domains)+len(stored.IPs) > 16384 || len(stored.Sets) > 64 || len(stored.Ports) > 64 || len(stored.ZapretL7) > 16 {
-			return c, ruleError(i, "matchers", "Too many addresses, sets, ports, or L7 protocols.")
+		if len(stored.Domains)+len(stored.IPs) > 16384 || len(stored.Sets) > 64 || len(stored.Lists) > MaxRuleLists || len(stored.Ports) > 64 || len(stored.ZapretL7) > 16 {
+			return c, ruleError(i, "matchers", "Too many addresses, sets, lists, ports, or L7 protocols.")
 		}
 		active := stored.Active()
 		r := &active
@@ -190,11 +214,8 @@ func ReadConfig(r io.Reader) (Config, error) {
 			return c, ruleError(i, "name", "Name must be at most 80 characters without control characters.")
 		}
 		hasTransport := r.Network != "" || len(r.Ports) > 0 || len(r.ZapretL7) > 0
-		if len(r.Domains)+len(r.IPs)+len(r.Sets) == 0 && !hasTransport {
-			return c, ruleError(i, "matchers", "No action target specified. Add a domain, IP/CIDR, set, or transport filter - one field is enough.")
-		}
-		if len(r.Domains)+len(r.IPs) > 16384 || len(r.Sets) > 64 {
-			return c, ruleError(i, "matchers", "Too many addresses or sets.")
+		if len(r.Domains)+len(r.IPs)+len(r.Sets)+len(r.Lists) == 0 && !hasTransport {
+			return c, ruleError(i, "matchers", "No action target specified. Add a domain, IP/CIDR, set, list, or transport filter - one field is enough.")
 		}
 		if r.Network != "" {
 			network, err := normalizeNetworkSpec(r.Network)
@@ -233,6 +254,17 @@ func ReadConfig(r io.Reader) (Config, error) {
 			r.Sets[j] = set
 		}
 		r.Sets = uniqueStrings(r.Sets)
+		for j, listName := range r.Lists {
+			listName = strings.TrimSpace(listName)
+			if !validRuleListName(listName) {
+				return c, ruleError(i, "lists", "Invalid list name \"%s\".", listName)
+			}
+			if _, ok := definedLists[listName]; !ok {
+				return c, ruleError(i, "lists", "List \"%s\" is not defined. Add it in Settings -> Remote lists.", listName)
+			}
+			r.Lists[j] = listName
+		}
+		r.Lists = uniqueStrings(r.Lists)
 		switch r.Action {
 		case "direct", "block", "zapret":
 			if r.Action == "zapret" {
@@ -328,6 +360,9 @@ func ReadConfig(r io.Reader) (Config, error) {
 		}
 		if stored.Conditions == nil || stored.Conditions.Sets {
 			stored.Sets = r.Sets
+		}
+		if stored.Conditions == nil || stored.Conditions.Lists {
+			stored.Lists = r.Lists
 		}
 		if stored.Conditions == nil || stored.Conditions.TransportEnabled() {
 			stored.Network = r.Network
@@ -545,7 +580,7 @@ func deriveNetworkFromZapretL7(l7 []string) string {
 }
 
 func isZapretUDPOnlyRule(r Rule) bool {
-	if len(r.Domains)+len(r.IPs)+len(r.Sets) > 0 {
+	if len(r.Domains)+len(r.IPs)+len(r.Sets)+len(r.Lists) > 0 {
 		return false
 	}
 	if r.Network == "udp" {
