@@ -89,7 +89,7 @@ func (r *IPOnDemandRisk) Warning(transparent TransparentSettings) string {
 	dnsDesc := "direct system DNS"
 	remediation := "Move proxy domain rules above IP rules unless early IP precedence is intentional."
 	if transparent.Enabled {
-		if validURL, err := validateDNSUpstreamURL(transparent.DNSUpstreamURL, transparent.IPv6); err == nil && validURL != "" {
+		if validURL, err := ValidateDNSUpstreamURL(transparent.DNSUpstreamURL, transparent.IPv6); err == nil && validURL != "" {
 			dnsDesc = fmt.Sprintf("encrypted dnsUpstreamURL (%s)", validURL)
 			remediation = "Move proxy domain rules above IP rules unless early IP precedence is intentional. Note: if this DoH/DoT IP is blocked by your ISP, Xray DNS fails closed rather than silently leaking to ISP DNS."
 		} else {
@@ -126,7 +126,7 @@ func (r RuntimeSettings) DNSUpstreamStatus() (state, detail string) {
 		return "", ""
 	}
 	if r.Transparent.DNSUpstreamURL != "" {
-		validURL, err := validateDNSUpstreamURL(r.Transparent.DNSUpstreamURL, r.Transparent.IPv6)
+		validURL, err := ValidateDNSUpstreamURL(r.Transparent.DNSUpstreamURL, r.Transparent.IPv6)
 		if err != nil {
 			return "", ""
 		}
@@ -162,7 +162,9 @@ func (r RuntimeSettings) EncryptedDNSWarning() string {
 
 var interfacePattern = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,15}$`)
 
-func validateLiteralDNSAddr(addr netip.Addr, ipv6 bool, field string) error {
+// ValidateLiteralDNSAddr checks that a literal DNS IP is valid for the given IPv6
+// setting and does not overlap FakeDNS pools.
+func ValidateLiteralDNSAddr(addr netip.Addr, ipv6 bool, field string) error {
 	if addr.Zone() != "" || addr.Is4In6() || addr.IsUnspecified() || addr.IsMulticast() || (!ipv6 && addr.Is6()) {
 		return fmt.Errorf("%s must be a literal, reachable DNS server IP", field)
 	}
@@ -172,7 +174,9 @@ func validateLiteralDNSAddr(addr netip.Addr, ipv6 bool, field string) error {
 	return nil
 }
 
-func validateDNSUpstreamURL(raw string, ipv6 bool) (string, error) {
+// ValidateDNSUpstreamURL validates and normalizes an encrypted DNS upstream URL
+// using Xray's literal-IP syntax (https+local:// or tls+local://).
+func ValidateDNSUpstreamURL(raw string, ipv6 bool) (string, error) {
 	if raw == "" {
 		return "", nil
 	}
@@ -217,7 +221,7 @@ func validateDNSUpstreamURL(raw string, ipv6 bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("dnsUpstreamURL must use a literal IP address, not a hostname")
 	}
-	if err := validateLiteralDNSAddr(addr, ipv6, "dnsUpstreamURL"); err != nil {
+	if err := ValidateLiteralDNSAddr(addr, ipv6, "dnsUpstreamURL"); err != nil {
 		return "", err
 	}
 	if portStr == "" && u.Host != host && !addr.Is6() {
@@ -261,11 +265,11 @@ func (c *Config) normalizeNetwork() error {
 	if err != nil {
 		return fmt.Errorf("dnsUpstream must be a literal, reachable DNS server IP")
 	}
-	if err := validateLiteralDNSAddr(addr, t.IPv6, "dnsUpstream"); err != nil {
+	if err := ValidateLiteralDNSAddr(addr, t.IPv6, "dnsUpstream"); err != nil {
 		return err
 	}
 	if t.DNSUpstreamURL != "" {
-		normalized, err := validateDNSUpstreamURL(t.DNSUpstreamURL, t.IPv6)
+		normalized, err := ValidateDNSUpstreamURL(t.DNSUpstreamURL, t.IPv6)
 		if err != nil {
 			return err
 		}

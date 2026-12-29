@@ -34,6 +34,8 @@ var signature = map[string]any{
 	"addsource": map[string]any{"content": "", "revision": "", "options": map[string]any{}},
 	"check":     map[string]any{}, "validate": map[string]any{"config": map[string]any{}, "mode": ""}, "nodes": map[string]any{},
 	"probe":      map[string]any{"refs": []any{}, "mode": "", "url": ""},
+	"check_exit": map[string]any{"refs": []any{}, "mode": "", "url": ""},
+	"test_dns":   map[string]any{"url": "", "upstream": "", "ipv6": false},
 	"zaprettune": map[string]any{"action": "", "wan": "", "targets": []any{}, "protocols": []any{}, "revision": "", "job": "", "strategy": ""},
 	"identity":   map[string]any{},
 	"service":    map[string]any{"action": ""},
@@ -49,6 +51,8 @@ type request struct {
 	Refs      []string          `json:"refs"`
 	Mode      string            `json:"mode"`
 	URL       string            `json:"url"`
+	Upstream  string            `json:"upstream"`
+	IPv6      *bool             `json:"ipv6"`
 	Config    json.RawMessage   `json:"config"`
 	Nodes     json.RawMessage   `json:"nodes"`
 	Revision  string            `json:"revision"`
@@ -218,6 +222,10 @@ func (b backend) call(ctx context.Context, method string, r request) (any, error
 		return map[string]any{"nodes": nodes}, nil
 	case "probe":
 		return b.probe(ctx, r)
+	case "check_exit":
+		return b.checkExit(ctx, r)
+	case "test_dns":
+		return b.testDNS(ctx, r)
 	case "zaprettune":
 		switch r.Action {
 		case "start":

@@ -141,6 +141,20 @@ nodes geographically closest to restricted regions. For region-sensitive rules, 
 endpoint that returns HTTP 2xx only from supported regions (non-2xx responses such as
 302/400/403/451 mark a server unavailable).
 
+To verify exit regions or test a specific URL on demand without adding background
+polling overhead, write-ACL RPC `check_exit` accepts 1–4 server `refs`, `mode`
+(`"exit"` default or `"url"`), and an optional `url`. It reuses the isolated
+temporary Xray probe lifecycle (without disturbing active traffic). In `"exit"` mode
+it fetches `https://1.1.1.1/cdn-cgi/trace` and parses `ip=` and `loc=`, returning
+per-ref `{ ok, exitIP, countryCode, latencyMs, error }`. In `"url"` mode it validates
+an HTTP/HTTPS URL (rejecting credentials, fragments, local/LAN hostnames, and
+private/loopback/link-local/CGNAT/FakeDNS IP literals), sends a short-timeout `GET`
+with a capped body read and no automatic redirects, treats HTTP `2xx`/`3xx` as
+reachable (`ok: true`) and `4xx`/`5xx` as errors (`ok: false`, `error: "HTTP <code>"`),
+and returns per-ref `{ ok, statusCode, finalURL, latencyMs, error }` (with
+`finalURL` sanitized of control characters and capped at 512 bytes, reporting
+redirect `Location` targets). Background monitoring remains untouched (`generate_204`).
+
 Sets expand from the loaded geodatabase pair. An unsupported set, a missing
 database, or regexp/keyword for Zapret blocks applying. Pair updates check
 the sets in use before atomic publication; the previous generation is kept.
@@ -218,7 +232,15 @@ multicast, zone, IPv4-mapped IPv6, and FakeDNS pool addresses are rejected.
 `dnsUpstream` stays a literal IP for `.lan`/`.local`/`.home.arpa`
 (`skipFallback: true`, `finalQuery: true`), the DNS `dokodemo-door` inbound, and
 `nonIPQuery: "skip"`. If the configured DoH/DoT IP is blocked by the ISP, Xray
-DNS fails closed rather than silently leaking to ISP DNS.
+DNS fails closed rather than silently leaking to ISP DNS. In LuCI, the
+`dnsUpstreamURL` control provides literal-IP DoH/DoT presets (plus `Custom URL...`
+for arbitrary saved values) and a live `Test DNS` button backed by write-ACL RPC
+`test_dns`. `test_dns` accepts optional `url`, `upstream`, and `ipv6` (falling
+back to saved `transparent.dnsUpstream` / `127.0.0.1` and `transparent.ipv6` when
+omitted), validates non-empty URLs with `core.ValidateDNSUpstreamURL` and plain
+upstreams with `core.ValidateLiteralDNSAddr`, sends a standard DNS wire-format
+query (DoH `POST application/dns-message`, DoT RFC 7858, or UDP port 53) with a
+short timeout, and returns `{ ok, latencyMs, answersCount, error }`.
 
 The router's own addresses, private networks, link-local, and multicast pass without Xray;
 extra exclusions go in `bypass` (named sets `bypass_v4` and `bypass_v6` inside
