@@ -40,6 +40,8 @@ type RuntimeSettings struct {
 	IPOnDemandRisk      *IPOnDemandRisk     `json:"ipOnDemandRisk,omitempty"`
 	AutoUpdate          bool                `json:"autoUpdate,omitempty"`
 	UpdateCheckHours    int                 `json:"updateCheckHours,omitempty"`
+	GeoAutoUpdate       bool                `json:"geoAutoUpdate,omitempty"`
+	GeoUpdateHours      int                 `json:"geoUpdateHours,omitempty"`
 }
 
 type IPOnDemandRisk struct {

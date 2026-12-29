@@ -127,7 +127,7 @@ func TestDiagnosticDirectOnlySkipsZapret(t *testing.T) {
 	}
 }
 
-func TestDiagnosticRoutesWarnsOnEarlyIPBeforeProxyDomain(t *testing.T) {
+func TestDiagnosticRoutesOkWhenEarlyIPPrecedesProxyDomain(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		rules     string
@@ -136,7 +136,7 @@ func TestDiagnosticRoutesWarnsOnEarlyIPBeforeProxyDomain(t *testing.T) {
 		{
 			name:      "direct-ip-before-proxy-domain",
 			rules:     `[{"ips":["203.0.113.0/24"],"action":"direct"},{"domains":["googleapis.com"],"action":"proxy","node":"local/exit"}]`,
-			wantState: "warning",
+			wantState: "ok",
 		},
 		{
 			name:      "proxy-domain-before-direct-ip",

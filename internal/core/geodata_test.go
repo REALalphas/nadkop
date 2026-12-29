@@ -176,3 +176,84 @@ func TestGeoRealDownloadedDatabase(t *testing.T) {
 		}
 	}
 }
+
+func TestGeoPreviewBreakdownSearchPagination(t *testing.T) {
+	db, err := OpenGeoDatabase(geoFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, err := db.Preview("mixed:service", "", 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.Total != 3 || preview.Filtered != 3 || !preview.HasMore || len(preview.Entries) != 2 || !preview.Zapret {
+		t.Fatalf("unexpected mixed preview: %+v", preview)
+	}
+	if preview.Breakdown["domain"] != 1 || preview.Breakdown["full"] != 1 || preview.Breakdown["ipv4"] != 1 {
+		t.Fatalf("unexpected breakdown: %+v", preview.Breakdown)
+	}
+	page2, err := db.Preview("mixed:service", "", 2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page2.HasMore || len(page2.Entries) != 1 || page2.Entries[0].Type != "ipv4" {
+		t.Fatalf("unexpected page2: %+v", page2)
+	}
+	filtered, err := db.Preview("mixed:service", "EXACT", 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filtered.Filtered != 1 || filtered.Total != 3 || filtered.Entries[0].Value != "exact.test" || filtered.Entries[0].Type != "full" {
+		t.Fatalf("unexpected filtered preview: %+v", filtered)
+	}
+	regexPrev, err := db.Preview("geosite:regex", "", 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if regexPrev.Zapret || regexPrev.Breakdown["plain"] == 0 && regexPrev.Breakdown["regexp"] == 0 {
+		t.Fatalf("expected non-zapret breakdown for geosite:regex: %+v", regexPrev)
+	}
+	if _, err := db.Preview("invalid:../bad", "", 0, 10); err == nil {
+		t.Fatal("invalid selector accepted")
+	}
+	if _, err := db.Preview("geosite:missing", "", 0, 10); err == nil {
+		t.Fatal("missing selector accepted")
+	}
+	// Inverse geoip preview reports unsupported cleanly without failing.
+	root := t.TempDir()
+	site := pbString(1, append(pbString(1, []byte("site")), pbString(2, append(pbInt(1, 2), pbString(2, []byte("a.test"))...))...))
+	cidr := append(pbString(1, []byte{127, 0, 0, 1}), pbInt(2, 32)...)
+	ip := pbString(1, append(pbString(1, []byte("inv")), append(pbString(2, cidr), pbInt(3, 1)...)...))
+	if err := InstallGeoFiles(root, site, ip); err != nil {
+		t.Fatal(err)
+	}
+	invDB, err := OpenGeoDatabase(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invPrev, err := invDB.Preview("geoip:inv", "", 0, 10)
+	if err != nil {
+		t.Fatalf("expected graceful unsupported preview, got error: %v", err)
+	}
+	if invPrev.Unsupported == "" || invPrev.Zapret || invPrev.Total != 1 {
+		t.Fatalf("unexpected inverse preview: %+v", invPrev)
+	}
+}
+
+func TestGeoSettingsAutoUpdateValidation(t *testing.T) {
+	c, err := ReadConfig(strings.NewReader(`{"geodata":{"autoUpdate":true,"intervalHours":12}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.Geodata.AutoUpdate || GeoUpdateInterval(c).Hours() != 12 {
+		t.Fatalf("unexpected geodata config: %+v", c.Geodata)
+	}
+	if GeoUpdateInterval(Config{}).Hours() != DefaultGeoUpdateIntervalHours {
+		t.Fatalf("unexpected default interval: %v", GeoUpdateInterval(Config{}))
+	}
+	for _, raw := range []string{`{"geodata":{"intervalHours":-1}}`, `{"geodata":{"intervalHours":169}}`} {
+		if _, err := ReadConfig(strings.NewReader(raw)); err == nil {
+			t.Fatalf("expected error for %s", raw)
+		}
+	}
+}

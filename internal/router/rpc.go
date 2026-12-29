@@ -28,7 +28,7 @@ const runPath = "/var/run/nadkop"
 const limit = 4 << 20
 
 var signature = map[string]any{
-	"get": map[string]any{}, "status": map[string]any{}, "geodata": map[string]any{}, "updategeo": map[string]any{"geodata": map[string]any{}},
+	"get": map[string]any{}, "status": map[string]any{}, "geodata": map[string]any{"set": "", "query": "", "offset": 0, "limit": 0}, "updategeo": map[string]any{"geodata": map[string]any{}},
 	"save":      map[string]any{"config": map[string]any{}, "nodes": []any{}, "revision": ""},
 	"import":    map[string]any{"content": ""},
 	"addsource": map[string]any{"content": "", "revision": "", "options": map[string]any{}},
@@ -42,6 +42,10 @@ var signature = map[string]any{
 
 type request struct {
 	Geodata   *core.GeoSettings `json:"geodata"`
+	Set       string            `json:"set"`
+	Query     string            `json:"query"`
+	Offset    int               `json:"offset"`
+	Limit     int               `json:"limit"`
 	Refs      []string          `json:"refs"`
 	Mode      string            `json:"mode"`
 	URL       string            `json:"url"`
@@ -87,6 +91,9 @@ func Run(args []string, in io.Reader, out io.Writer) error {
 			value = map[string]any{"error": "Invalid or oversized request"}
 		} else {
 			timeout := 24 * time.Second
+			if args[1] == "updategeo" {
+				timeout = 75 * time.Second
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			result, err := (backend{configPath, nodesPath, runPath}).call(ctx, args[1], req)
@@ -170,6 +177,9 @@ func parseNodes(data []byte) ([]core.Node, error) {
 func (b backend) call(ctx context.Context, method string, r request) (any, error) {
 	switch method {
 	case "geodata":
+		if r.Set != "" {
+			return b.geoPreview(r.Set, r.Query, r.Offset, r.Limit)
+		}
 		return b.geoCatalogue(), nil
 	case "updategeo":
 		return b.updateGeo(ctx, r.Geodata)

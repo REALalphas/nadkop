@@ -107,7 +107,8 @@ start_service() {
 		procd_close_instance
 	fi
 	if [ "$(jsonfilter -i "$generation/runtime.json" -e '@.updateIntervalHours')" -gt 0 ] ||
-	   [ "$(jsonfilter -i "$generation/runtime.json" -e '@.autoUpdate')" = "true" ]; then
+	   [ "$(jsonfilter -i "$generation/runtime.json" -e '@.autoUpdate')" = "true" ] ||
+	   [ "$(jsonfilter -i "$generation/runtime.json" -e '@.geoAutoUpdate')" = "true" ]; then
 		procd_open_instance updater
 		procd_set_param command /usr/bin/nadkop updater
 		procd_set_param respawn 3600 5 5

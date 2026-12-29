@@ -17,7 +17,7 @@ func UpdateGeoData(ctx context.Context, c Config, root string) error {
 	settings := []string{urls.GeositeURL, urls.GeoIPURL}
 	payload := make([][]byte, 2)
 	failures := make([]error, 2)
-	client := &http.Client{Timeout: 16 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+	client := &http.Client{Timeout: 60 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
 		if r.URL.Scheme != "https" || len(via) > 5 {
 			return errors.New("invalid geo redirect")
 		}
@@ -38,7 +38,7 @@ func UpdateGeoData(ctx context.Context, c Config, root string) error {
 				failures[i] = err
 				return
 			}
-			req.Header.Set("User-Agent", "Nadkop/0.2")
+			req.Header.Set("User-Agent", "Nadkop/0.4")
 			response, err := client.Do(req)
 			if err != nil {
 				failures[i] = errors.New("Failed to download geodatabase")
@@ -72,7 +72,7 @@ func UpdateGeoData(ctx context.Context, c Config, root string) error {
 		return err
 	}
 	candidate := &GeoDatabase{site: site, ip: ip}
-	for _, r := range c.Rules {
+	for _, r := range c.Active().Rules {
 		domains, _, err := ruleMatches(r, candidate)
 		if err != nil {
 			return fmt.Errorf("Databases were not updated: %w", err)

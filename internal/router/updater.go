@@ -26,6 +26,7 @@ func Updater(ctx context.Context) error {
 	started := time.Now()
 	last := started
 	lastAutoCheck := time.Unix(b.readSelfUpdateState().LastCheckAt, 0)
+	lastGeoUpdate := b.lastGeoUpdateTime()
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	for {
@@ -49,6 +50,14 @@ func Updater(ctx context.Context) error {
 				if err != nil {
 					fmt.Fprintln(os.Stderr, "nadkop: automatic refresh failed; inspect service status and configuration diagnostics")
 				}
+			}
+			if c.Geodata.AutoUpdate && now.Sub(started) >= 5*time.Minute && now.Sub(lastGeoUpdate) >= core.GeoUpdateInterval(c) {
+				lastGeoUpdate = now
+				geoCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
+				if err := b.updateGeoScheduled(geoCtx); err != nil {
+					fmt.Fprintln(os.Stderr, "nadkop: automatic geodatabase update failed; inspect service status and configuration diagnostics")
+				}
+				cancel()
 			}
 			// Give a freshly booted router time to bring up WAN/DNS/NTP before checking for releases.
 			if c.Updates.Auto && now.Sub(started) >= 5*time.Minute && now.Sub(lastAutoCheck) >= core.UpdateInterval(c) {

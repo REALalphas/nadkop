@@ -69,15 +69,16 @@ Rules are evaluated from top to bottom; the first matching rule wins.
 
 When **any** rule in your configuration contains `ips`, `geoip:*`, or `mixed:*`,
 Nadkop compiles Xray with `"domainStrategy": "IPOnDemand"`
-(`internal/core/compile.go`). Under `IPOnDemand`, if an IP or GeoIP rule (for
-example a `direct` rule with `geoip:ru` or custom CIDRs) is placed **above**
-your Google AI `proxy` rule, Xray resolves the hostname through real upstream
-DNS (bypassing FakeDNS) to evaluate the IP rule first. If the resolved address
-matches that earlier `direct` rule — or if an earlier `direct`/`zapret` domain
-rule matches — traffic exits directly before reaching the Google AI rule.
+(`internal/core/compile.go`). To prevent `IPOnDemand` from resolving `proxy`
+domains through upstream DNS or matching an earlier `direct`/`zapret` IP rule
+on an edge/anycast IP, Nadkop automatically emits domain matches (up through
+the last `proxy` domain rule following an IP rule) ahead of IP/`geoip:*`/
+`mixed:*` matches while preserving relative order among domain matches and
+among IP matches. Keeping `direct`/`zapret`/DoH IP rules below your Google AI
+`proxy` rule is still recommended so your config matches the compiled order.
 
-Place rules in this order (use the up/down arrows in **Services → nadkop →
-Rules**, then **Save and apply**):
+Recommended order (use the up/down arrows in **Services → nadkop → Rules**,
+then **Save and apply**):
 
 1. Optional DoH/DoT resolver **domain** `block` rule (so `dns.google` is
    blocked rather than matched by a broad Google `proxy` rule below, without

@@ -10,7 +10,7 @@
 
 var api = {};
 [['get', []], ['validate',['config']], ['status', []], ['identity', []], ['save', ['config', 'nodes', 'revision']],
- ['geodata', []], ['updategeo', ['geodata']], ['update', ['action']], ['probe', ['refs', 'mode', 'url']], ['zaprettune', ['action','wan','targets','protocols','revision','job','strategy']], ['import', ['content']], ['addsource', ['content', 'revision', 'options']], ['nodes', []], ['check', []], ['service', ['action']]].forEach(function(m) {
+ ['geodata', ['set', 'query', 'offset', 'limit']], ['updategeo', ['geodata']], ['update', ['action']], ['probe', ['refs', 'mode', 'url']], ['zaprettune', ['action','wan','targets','protocols','revision','job','strategy']], ['import', ['content']], ['addsource', ['content', 'revision', 'options']], ['nodes', []], ['check', []], ['service', ['action']]].forEach(function(m) {
  api[m[0]] = rpc.declare({ object: 'nadkop', method: m[0], params: m[1], expect: { '': {} }, nobatch: m[0] === 'probe' || m[0] === 'zaprettune' || m[0] === 'update', reject: true });
 });
 
@@ -935,6 +935,42 @@ return view.extend({
     nodeTags = result.nodes || []; rules(); renderPoolFilters(); renderPool();
    });
   }
+  var geoPresets = [
+   {
+    id: 'loyalsoldier',
+    label: 'Loyalsoldier (default, global)',
+    geositeURL: 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat',
+    geoipURL: 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat',
+    note: '~12.2 + 16.1 MiB. Includes geosite:discord (28 domains), youtube, telegram, google-gemini, geoip:ru. No geoip:discord (Discord voice UDP uses IP ranges).'
+   },
+   {
+    id: 'loyalsoldier-2capy',
+    label: 'Loyalsoldier + 2capyvpn GeoIP (adds geoip:discord)',
+    geositeURL: 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat',
+    geoipURL: 'https://github.com/spanchy/2capyvpn-geoip/releases/latest/download/geoip.dat',
+    note: '~12.2 + 1.7 MiB. Adds geoip:discord (10 CIDRs, includes shared Cloudflare/GCP ranges), telegram, openai, meta, roblox. Drops geoip:ru and country sets.'
+   },
+   {
+    id: 'geo-slim',
+    label: 'geo-slim (RU lists, compact)',
+    geositeURL: 'https://github.com/xmaxcher/geo-slim/releases/latest/download/geosite.dat',
+    geoipURL: 'https://github.com/xmaxcher/geo-slim/releases/latest/download/geoip.dat',
+    note: '~6.5 + 1.8 MiB. RU-focused (ru-blocked, ru-available-only-inside, re-filter, geoip:ru). No discord, youtube, or telegram sets.'
+   }
+  ];
+  function formatGeoBytes(bytes) {
+   if (!bytes || bytes <= 0) return '';
+   if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MiB';
+   if (bytes >= 1024) return Math.round(bytes / 1024) + ' KiB';
+   return bytes + ' B';
+  }
+  function geoPresetID(geositeURL, geoipURL) {
+   for (var i = 0; i < geoPresets.length; i++) {
+    var p = geoPresets[i];
+    if (p.geositeURL === geositeURL && p.geoipURL === geoipURL) return p.id;
+   }
+   return 'custom';
+  }
   function geoDisplay(item) {
    if (item.kind==='geoip' && /^[a-z]{2}$/.test(item.name)) {
     try { return new Intl.DisplayNames(['en'],{type:'region'}).of(item.name.toUpperCase()) + ' · ' + item.id; } catch(e) {}
@@ -944,31 +980,166 @@ return view.extend({
   function loadGeoCatalogue() {
    return checked(api.geodata()).then(function(result) { geoCatalogue=result;paintActionCompatibility();if(validationAttempted)paintRuleErrors();return result; });
   }
-  function openGeoPicker(rule) {
-   var query='',kind='',limit=100,content=E('div',{'class':'nk-geo-picker'}),results=E('div',{'class':'nk-geo-results'}),message=E('small',{role:'status'});
+  function openGeoPicker(rule, initialSet) {
+   var query='',kind='',onlySelected=false,limit=100;
+   var previewID=initialSet||'',previewQuery='',previewToken=0,previewTimer=null,previewCache=null;
+   var content=E('div',{'class':'nk-geo-picker'});
+   var listPane=E('div',{'class':'nk-geo-list-pane'});
+   var results=E('div',{'class':'nk-geo-results'}),message=E('small',{role:'status'});
+   var previewPane=E('div',{'class':'nk-geo-preview-pane','aria-live':'polite'});
+   var previewBody=E('div',{'class':'nk-geo-preview-body'});
+   var previewSearch=input('',function(value){
+    previewQuery=value.trim();
+    clearTimeout(previewTimer);
+    previewTimer=setTimeout(function(){if(previewID&&content.isConnected)loadPreview(previewID,0,false);},150);
+   },'search');
+   previewSearch.setAttribute('aria-label','Filter set contents');
+   previewSearch.setAttribute('placeholder','Filter domains or IPs inside set…');
+   var previewHeader=E('div',{'class':'nk-geo-preview-head'});
+   var previewMeta=E('div',{'class':'nk-geo-breakdown'});
+   var previewStatus=E('small',{role:'status'});
+   var previewSearchWrap=E('div',{'class':'nk-geo-preview-search'},[previewSearch]);
+   previewPane.append(previewHeader,previewMeta,previewSearchWrap,previewStatus,previewBody);
+   function findItem(id) {
+    var list=geoCatalogue&&geoCatalogue.items||[];
+    for(var i=0;i<list.length;i++)if(list[i].id===id)return list[i];
+    return {id:id,name:id.split(':').slice(1).join(':'),kind:id.split(':')[0],count:0,zapret:true};
+   }
+   function isSetBlocked(item) {
+    return !!item.unsupported||(rule.action==='zapret'&&!item.zapret);
+   }
+   function toggleSet(item) {
+    rule.sets=rule.sets||[];
+    var idx=rule.sets.indexOf(item.id);
+    if(idx>=0)rule.sets.splice(idx,1);
+    else if(!isSetBlocked(item))rule.sets.push(item.id);
+    changed();rules();draw();renderPreviewHeader();
+   }
+   function renderPreviewHeader() {
+    if(!previewID){
+     domReplace(previewHeader,[E('strong',{},['Set contents'])]);
+     domReplace(previewMeta,[]);
+     previewSearchWrap.hidden=true;
+     previewStatus.textContent='';
+     domReplace(previewBody,[E('p',{'class':'nk-geo-empty'},['Select a set or click the eye icon to inspect its domains and IP ranges.'])]);
+     return;
+    }
+    var item=findItem(previewID),selected=(rule.sets||[]).indexOf(previewID)>=0,blocked=isSetBlocked(item);
+    var compatText=item.unsupported?'Unavailable':item.zapret?'Zapret OK':'Xray (VPN) only';
+    var compatClass=item.unsupported?'is-error':item.zapret?'is-ok':'is-warn';
+    var toggleBtn=E('button',{type:'button','class':'cbi-button '+(selected?'cbi-button-neutral':'cbi-button-action')+' nk-action',
+     disabled:blocked&&!selected?'':null,
+     title:item.unsupported||(blocked?'Set is only supported by Xray (VPN)':null),
+     click:function(){toggleSet(item);}},[selected?'Remove from rule':'Add to rule']);
+    domReplace(previewHeader,[
+     E('div',{'class':'nk-geo-preview-title'},[E('strong',{},[geoDisplay(item)]),E('span',{'class':'nk-geo-badge '+compatClass},[compatText])]),
+     toggleBtn
+    ]);
+    previewSearchWrap.hidden=!!item.unsupported;
+   }
+   function renderPreviewData(data, append) {
+    var breakdown=data.breakdown||{};
+    var order=[['domain','domain'],['full','full'],['plain','plain'],['regexp','regexp'],['ipv4','IPv4'],['ipv6','IPv6']];
+    domReplace(previewMeta,order.filter(function(p){return breakdown[p[0]]>0;}).map(function(p){
+     var warn=p[0]==='plain'||p[0]==='regexp';
+     return E('span',{'class':'nk-geo-chip'+(warn?' is-warn':'')},[breakdown[p[0]]+' '+p[1]]);
+    }));
+    if(data.unsupported){
+     previewSearchWrap.hidden=true;
+     previewStatus.textContent=data.unsupported;
+     domReplace(previewBody,[E('p',{'class':'nk-geo-empty'},[data.unsupported])]);
+     return;
+    }
+    previewSearchWrap.hidden=false;
+    var existing=append&&previewCache&&previewCache.entries?previewCache.entries:[];
+    var entries=existing.concat(data.entries||[]);
+    previewCache={entries:entries,filtered:data.filtered||entries.length,total:data.total||entries.length,hasMore:!!data.hasMore};
+    previewStatus.textContent=previewCache.filtered
+     ? 'Showing '+entries.length+' of '+previewCache.filtered+(previewQuery?' matching (total '+previewCache.total+')':' entries')
+     : (previewQuery?'No entries match "'+previewQuery+'"':'No entries available for preview.');
+    var list=E('ul',{'class':'nk-geo-entries'},entries.map(function(entry){
+     var warn=entry.type==='plain'||entry.type==='regexp';
+     return E('li',{'class':'nk-geo-entry'},[
+      E('code',{},[entry.value]),
+      E('span',{'class':'nk-geo-type'+(warn?' is-warn':'')},[entry.type])
+     ]);
+    }));
+    var nodes=[list];
+    if(previewCache.hasMore){
+     nodes.push(button('Show more',function(){loadPreview(previewID,entries.length,true);}));
+    }
+    domReplace(previewBody,nodes);
+   }
+   function loadPreview(id, offset, append) {
+    previewID=id;
+    var token=++previewToken;
+    if(!append){
+     previewCache=null;
+     renderPreviewHeader();
+     previewStatus.textContent='Loading contents…';
+     domReplace(previewBody,[]);
+    }
+    draw();
+    checked(api.geodata(id,previewQuery,offset,100)).then(function(result){
+     if(token!==previewToken||!content.isConnected)return;
+     if(!Array.isArray(result.entries)&&!result.unsupported){
+      previewStatus.textContent='Content preview is unavailable.';
+      domReplace(previewBody,[]);
+      return;
+     }
+     renderPreviewData(result,append);
+    }).catch(function(err){
+     if(token!==previewToken||!content.isConnected)return;
+     previewStatus.textContent=err.message||'Failed to load set contents.';
+     domReplace(previewBody,[]);
+    });
+   }
    function draw() {
-    var items=(geoCatalogue && geoCatalogue.items || []).filter(function(item) {return (!kind||item.kind===kind)&&(!query||(geoDisplay(item)+' '+item.name).toLocaleLowerCase().includes(query));});
+    var items=(geoCatalogue && geoCatalogue.items || []).filter(function(item) {
+     if(onlySelected&&(rule.sets||[]).indexOf(item.id)<0)return false;
+     return (!kind||item.kind===kind)&&(!query||(geoDisplay(item)+' '+item.name).toLocaleLowerCase().includes(query));
+    });
     items.sort(function(a,b){var ax=a.id.endsWith(':'+query),bx=b.id.endsWith(':'+query);return ax===bx?a.id.localeCompare(b.id):ax?-1:1;});
     message.textContent=items.length ? 'Showing '+Math.min(limit,items.length)+' of '+items.length : geoCatalogue && geoCatalogue.message || 'Nothing found';
     domReplace(results,items.slice(0,limit).map(function(item) {
-     var selected=(rule.sets||[]).indexOf(item.id)>=0,unsupported=!!item.unsupported||rule.action==='zapret'&&!item.zapret;
-     return E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-geo-result','aria-pressed':String(selected),disabled:unsupported&&!selected?'':null,
+     var selected=(rule.sets||[]).indexOf(item.id)>=0,unsupported=isSetBlocked(item);
+     var toggleBtn=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-geo-result','aria-pressed':String(selected),disabled:unsupported&&!selected?'':null,
       title:item.unsupported|| (unsupported?'Set is only supported by Xray (VPN)':null),click:function(){
-       rule.sets=rule.sets||[];var i=rule.sets.indexOf(item.id);if(i>=0)rule.sets.splice(i,1);else rule.sets.push(item.id);changed();rules();draw();
+       toggleSet(item);
+       if(previewID!==item.id){previewQuery='';previewSearch.value='';loadPreview(item.id,0,false);}
       }},[E('span',{},[selected?'✓ ':'',geoDisplay(item)]),E('small',{},[item.count + (item.unsupported?' · unavailable':unsupported?' · Xray (VPN) only':'')])]);
+     var inspectBtn=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-geo-inspect','aria-label':'Inspect '+item.id,title:'Show contents',
+      click:function(){previewQuery='';previewSearch.value='';loadPreview(item.id,0,false);}},[picker.icon('eye')]);
+     return E('div',{'class':'nk-geo-row'+(previewID===item.id?' is-previewing':'')},[toggleBtn,inspectBtn]);
     }));
     if(items.length>limit)results.append(button('More',function(){limit+=100;draw();}));
    }
-   var search=input('',function(value){query=value.trim().toLocaleLowerCase();limit=100;draw();},'search');search.setAttribute('aria-label','Search sets');search.setAttribute('placeholder','github, youtube, telegram, country…');
-   var filter=select('',[['','All'],['mixed','Domains + IP'],['geosite','Sites'],['geoip','IP and countries']],function(value){kind=value;draw();});filter.setAttribute('aria-label','Set type');
-   content.append(E('div',{'class':'nk-geo-filters'},[search,filter]),message,results);
-   ui.showModal('Routing sets',[content,E('div',{'class':'right'},[button('Done',function(){ui.hideModal();})])]);search.focus();
+   var search=input('',function(value){query=value.trim().toLocaleLowerCase();limit=100;draw();},'search');search.setAttribute('aria-label','Search sets');search.setAttribute('placeholder','discord, github, youtube, telegram…');
+   var filter=select('',[['','All'],['mixed','Domains + IP'],['geosite','Sites'],['geoip','IP and countries']],function(value){kind=value;limit=100;draw();});filter.setAttribute('aria-label','Set type');
+   var selectedToggle=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-action','aria-pressed':'false',
+    click:function(ev){onlySelected=!onlySelected;ev.currentTarget.setAttribute('aria-pressed',String(onlySelected));ev.currentTarget.classList.toggle('is-active',onlySelected);limit=100;draw();}},['Selected']);
+   listPane.append(E('div',{'class':'nk-geo-filters'},[search,filter,selectedToggle]),message,results);
+   content.append(E('div',{'class':'nk-geo-layout'},[listPane,previewPane]));
+   renderPreviewHeader();
+   ui.showModal('Routing sets',[content,E('div',{'class':'right'},[button('Done',function(){clearTimeout(previewTimer);ui.hideModal();})])]);
+   var modal=content.closest('.modal,[role="dialog"]');if(modal)modal.classList.add('nk-geo-modal');
+   search.focus();
    results.textContent='Loading catalogue…';
-   (geoCatalogue?Promise.resolve(geoCatalogue):loadGeoCatalogue()).then(function(){if(content.isConnected)draw();}).catch(function(err){message.textContent=err.message;results.textContent='';});
+   (geoCatalogue?Promise.resolve(geoCatalogue):loadGeoCatalogue()).then(function(){
+    if(!content.isConnected)return;
+    draw();
+    if(previewID)loadPreview(previewID,0,false);
+   }).catch(function(err){message.textContent=err.message;results.textContent='';});
   }
   function geoRuleField(rule) {
-   var box=E('div',{'class':'nk-set-choices'},(rule.sets||[]).map(function(set){return E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-action',title:'Remove set','aria-label':'Remove '+set,
-    click:function(){rule.sets=rule.sets.filter(function(value){return value!==set;});changed();rules();}},[set,picker.icon('x')]);}));
+   var box=E('div',{'class':'nk-set-choices'},(rule.sets||[]).map(function(set){
+    return E('span',{'class':'nk-set-chip'},[
+     E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-action nk-set-chip-open',title:'Inspect '+set,'aria-label':'Inspect '+set,
+      click:function(){openGeoPicker(rule,set);}},[set]),
+     E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-action nk-set-chip-remove',title:'Remove set','aria-label':'Remove '+set,
+      click:function(){rule.sets=rule.sets.filter(function(value){return value!==set;});changed();rules();}},[picker.icon('x')])
+    ]);
+   }));
    box.append(button('Add set',function(){openGeoPicker(rule);}));return field('Sets',box);
   }
   function ipEditor(rule) {
@@ -978,12 +1149,53 @@ return view.extend({
   }
   function renderGeoSettings(result) {
    var settings=config.geodata||{},defaults=result.sources||{};
-   domReplace(geoSettingsBox,[
-    E('p',{role:'status'},[(result.items||[]).length ? 'Sets: '+result.items.length+(result.updatedAt?' · '+new Date(result.updatedAt*1000).toLocaleString():'') : result.message||'Databases not loaded yet']),
-    field('Geosite URL',input(settings.geositeURL||defaults.geositeURL||'',function(value){config.geodata=config.geodata||{};config.geodata.geositeURL=value;changed();},'url')),
-    field('GeoIP URL',input(settings.geoipURL||defaults.geoipURL||'',function(value){config.geodata=config.geodata||{};config.geodata.geoipURL=value;changed();},'url')),
+   var curSite=settings.geositeURL||defaults.geositeURL||'',curIP=settings.geoipURL||defaults.geoipURL||'';
+   var currentPreset=geoPresetID(curSite,curIP);
+   var sizes=[result.geositeBytes?'geosite '+formatGeoBytes(result.geositeBytes):'',result.geoipBytes?'geoip '+formatGeoBytes(result.geoipBytes):''].filter(Boolean).join(' · ');
+   var summaryText=(result.items||[]).length
+    ? 'Sets: '+result.items.length+(sizes?' · '+sizes:'')+(result.updatedAt?' · '+new Date(result.updatedAt*1000).toLocaleString():'')
+    : result.message||'Databases not loaded yet';
+   var lastUpdate=result.lastUpdate;
+   var lastUpdateLine=lastUpdate&&lastUpdate.updatedAt
+    ? E('p',{'class':'nk-geo-last-update'},['Last automatic update: '+new Date(lastUpdate.updatedAt*1000).toLocaleString()+' · '+(lastUpdate.ok?'OK':(lastUpdate.error||lastUpdate.state))])
+    : null;
+   var presetNote=E('p',{'class':'cbi-value-description nk-geo-preset-note'},[]);
+   function updatePresetNote(id) {
+    var p=geoPresets.find(function(x){return x.id===id;});
+    presetNote.textContent=p?p.note:'Custom HTTPS URLs for geosite.dat and geoip.dat (max 64 MiB each).';
+   }
+   var siteInput=input(curSite,function(value){config.geodata=config.geodata||{};config.geodata.geositeURL=value;changed();syncPreset();},'url');
+   var ipInput=input(curIP,function(value){config.geodata=config.geodata||{};config.geodata.geoipURL=value;changed();syncPreset();},'url');
+   var presetSelect=select(currentPreset,geoPresets.map(function(p){return [p.id,p.label];}).concat([['custom','Custom URLs']]),function(value){
+    var p=geoPresets.find(function(x){return x.id===value;});
+    if(p){
+     config.geodata=config.geodata||{};
+     config.geodata.geositeURL=p.geositeURL;
+     config.geodata.geoipURL=p.geoipURL;
+     siteInput.value=p.geositeURL;
+     ipInput.value=p.geoipURL;
+     changed();
+    }
+    updatePresetNote(value);
+   });
+   function syncPreset() {
+    var id=geoPresetID(siteInput.value.trim(),ipInput.value.trim());
+    presetSelect.value=id;
+    updatePresetNote(id);
+   }
+   updatePresetNote(currentPreset);
+   var children=[
+    E('p',{role:'status'},[summaryText]),
+    lastUpdateLine,
+    field('Source preset',presetSelect),
+    presetNote,
+    field('Automatic geodatabase updates',select(settings.autoUpdate?'on':'off',[['off','Disabled'],['on','Enabled']],function(value){config.geodata=config.geodata||{};config.geodata.autoUpdate=value==='on';changed();}),'When enabled, the updater refreshes geosite.dat and geoip.dat automatically after saving and applying. Existing rules are validated before replacing active files.'),
+    field('Geodatabase update interval, hours',input(settings.intervalHours||0,function(value){config.geodata=config.geodata||{};config.geodata.intervalHours=Number(value);changed();},'number'),'0 — default (24 hours); 1 to 168 — custom interval.'),
+    field('Geosite URL',siteInput),
+    field('GeoIP URL',ipInput),
     button('Update databases',function(){return task(function(){return checked(api.updategeo(config.geodata||{})).then(function(value){geoCatalogue=value;renderGeoSettings(value);});});})
-   ]);
+   ].filter(Boolean);
+   domReplace(geoSettingsBox,children);
   }
   function ruleMatchers(rule) {
    var state=ruleView(rule);
