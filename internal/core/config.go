@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"unicode"
@@ -39,6 +40,9 @@ type Rule struct {
 	IPs        []string           `json:"ips,omitempty"`
 	Sets       []string           `json:"sets,omitempty"`
 	Domains    []string           `json:"domains"`
+	Network    string             `json:"network,omitempty"`
+	Ports      []string           `json:"ports,omitempty"`
+	ZapretL7   []string           `json:"zapretL7,omitempty"`
 	Action     string             `json:"action"`
 	Node       string             `json:"node,omitempty"`
 	NodeRef    string             `json:"nodeRef,omitempty"`
@@ -62,6 +66,7 @@ type Config struct {
 	Default             string              `json:"default"`
 	SOCKSPort           int                 `json:"socksPort"`
 	ZapretArgs          []string            `json:"zapretArgs"`
+	ZapretUDPArgs       []string            `json:"zapretUdpArgs,omitempty"`
 	WANInterface        string              `json:"wanInterface"`
 	Picker              PickerSettings      `json:"picker,omitempty"`
 }
@@ -170,12 +175,13 @@ func ReadConfig(r io.Reader) (Config, error) {
 		}
 	}
 	hasZapret := false
+	needsZapretArgs := false
 	multiGroups := 0
 	groupRefs := map[string]bool{}
 	for i := range c.Rules {
 		stored := &c.Rules[i]
-		if len(stored.Domains)+len(stored.IPs) > 16384 || len(stored.Sets) > 64 {
-			return c, ruleError(i, "matchers", "Too many addresses or sets.")
+		if len(stored.Domains)+len(stored.IPs) > 16384 || len(stored.Sets) > 64 || len(stored.Ports) > 64 || len(stored.ZapretL7) > 16 {
+			return c, ruleError(i, "matchers", "Too many addresses, sets, ports, or L7 protocols.")
 		}
 		active := stored.Active()
 		r := &active
@@ -183,11 +189,33 @@ func ReadConfig(r io.Reader) (Config, error) {
 		if utf8.RuneCountInString(r.Name) > 80 || strings.IndexFunc(r.Name, unicode.IsControl) >= 0 {
 			return c, ruleError(i, "name", "Name must be at most 80 characters without control characters.")
 		}
-		if len(r.Domains)+len(r.IPs)+len(r.Sets) == 0 {
-			return c, ruleError(i, "matchers", "No action target specified. Add a domain, IP/CIDR, or set - one field is enough.")
+		hasTransport := r.Network != "" || len(r.Ports) > 0 || len(r.ZapretL7) > 0
+		if len(r.Domains)+len(r.IPs)+len(r.Sets) == 0 && !hasTransport {
+			return c, ruleError(i, "matchers", "No action target specified. Add a domain, IP/CIDR, set, or transport filter - one field is enough.")
 		}
 		if len(r.Domains)+len(r.IPs) > 16384 || len(r.Sets) > 64 {
 			return c, ruleError(i, "matchers", "Too many addresses or sets.")
+		}
+		if r.Network != "" {
+			network, err := normalizeNetworkSpec(r.Network)
+			if err != nil {
+				return c, ruleError(i, "network", "Invalid network \"%s\". Use tcp, udp, or tcp,udp.", r.Network)
+			}
+			r.Network = network
+		}
+		if len(r.Ports) > 0 {
+			ports, err := normalizePorts(r.Ports)
+			if err != nil {
+				return c, ruleError(i, "ports", "%s", err.Error())
+			}
+			r.Ports = ports
+		}
+		if len(r.ZapretL7) > 0 {
+			l7, err := normalizeZapretL7(r.ZapretL7)
+			if err != nil {
+				return c, ruleError(i, "zapretL7", "%s", err.Error())
+			}
+			r.ZapretL7 = l7
 		}
 		for j, value := range r.IPs {
 			v, err := normalizeIP(strings.TrimSpace(value))
@@ -209,6 +237,12 @@ func ReadConfig(r io.Reader) (Config, error) {
 		case "direct", "block", "zapret":
 			if r.Action == "zapret" {
 				hasZapret = true
+				if !isZapretUDPOnlyRule(*r) {
+					needsZapretArgs = true
+				}
+				if len(r.ZapretL7) > 0 && !zapretL7MatchesNetwork(r.ZapretL7, r.Network) {
+					return c, ruleError(i, "zapretL7", "Selected L7 protocols do not match network \"%s\".", r.Network)
+				}
 			}
 			if r.Node != "" || r.NodeRef != "" || len(r.NodeRefs) > 0 || r.Selection != nil {
 				return c, ruleError(i, "action", "Selected servers are only used with the \"VPN\" action.")
@@ -295,6 +329,13 @@ func ReadConfig(r io.Reader) (Config, error) {
 		if stored.Conditions == nil || stored.Conditions.Sets {
 			stored.Sets = r.Sets
 		}
+		if stored.Conditions == nil || stored.Conditions.TransportEnabled() {
+			stored.Network = r.Network
+			stored.Ports = r.Ports
+			if stored.Action == "zapret" {
+				stored.ZapretL7 = r.ZapretL7
+			}
+		}
 		if stored.Action == "proxy" {
 			stored.Node, stored.NodeRef, stored.NodeRefs = r.Node, r.NodeRef, r.NodeRefs
 			if len(r.NodeRefs) > 1 {
@@ -312,12 +353,15 @@ func ReadConfig(r io.Reader) (Config, error) {
 	if multiGroups > 0 && (c.SOCKSPort == HealthAPIPort || c.SOCKSPort == HealthSOCKSPort) {
 		return c, fmt.Errorf("SOCKS port conflicts with server health monitoring")
 	}
-	if hasZapret && (!regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,15}$`).MatchString(c.WANInterface) || len(c.ZapretArgs) == 0) {
+	if hasZapret && (!regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,15}$`).MatchString(c.WANInterface) || (needsZapretArgs && len(c.ZapretArgs) == 0)) {
 		return c, fmt.Errorf("zapret requires wanInterface (Linux device name) and zapretArgs")
 	}
 	// The marked Zapret outbound preserves ordered domain exceptions.
 	if len(c.ZapretArgs) > 64 {
 		return c, fmt.Errorf("at most 64 Zapret arguments are supported")
+	}
+	if len(c.ZapretUDPArgs) > 64 {
+		return c, fmt.Errorf("at most 64 Zapret UDP arguments are supported")
 	}
 	if !hasZapret {
 		return c, nil
@@ -340,7 +384,238 @@ func ReadConfig(r io.Reader) (Config, error) {
 			}
 		}
 	}
+	if err := validateZapretUDPArgs(c.ZapretUDPArgs); err != nil {
+		return c, err
+	}
 	return c, nil
+}
+
+var allowedZapretL7 = map[string]string{
+	"http":      "tcp",
+	"tls":       "tcp",
+	"quic":      "udp",
+	"wireguard": "udp",
+	"dht":       "udp",
+	"discord":   "udp",
+	"stun":      "udp",
+	"unknown":   "both",
+}
+
+func defaultZapretUDPArgs() []string {
+	return []string{"--dpi-desync=fake", "--dpi-desync-repeats=6"}
+}
+
+func normalizeNetworkSpec(raw string) (string, error) {
+	cleaned := strings.ToLower(strings.TrimSpace(raw))
+	if cleaned == "" {
+		return "", nil
+	}
+	hasTCP, hasUDP := false, false
+	for _, part := range strings.Split(cleaned, ",") {
+		tok := strings.TrimSpace(part)
+		switch tok {
+		case "tcp":
+			hasTCP = true
+		case "udp":
+			hasUDP = true
+		default:
+			return "", fmt.Errorf("invalid network %q", raw)
+		}
+	}
+	switch {
+	case hasTCP && hasUDP:
+		return "tcp,udp", nil
+	case hasTCP:
+		return "tcp", nil
+	case hasUDP:
+		return "udp", nil
+	default:
+		return "", fmt.Errorf("invalid network %q", raw)
+	}
+}
+
+func normalizePorts(raw []string) ([]string, error) {
+	out := []string{}
+	for _, entry := range raw {
+		for _, piece := range strings.Split(entry, ",") {
+			token := strings.TrimSpace(piece)
+			if token == "" {
+				continue
+			}
+			bounds := strings.Split(token, "-")
+			if len(bounds) > 2 {
+				return nil, fmt.Errorf("Invalid port or range \"%s\". Examples: 443 or 19294-19344.", token)
+			}
+			start, err := parseStrictPort(bounds[0])
+			if err != nil {
+				return nil, fmt.Errorf("Invalid port \"%s\". Ports must be between 1 and 65535.", token)
+			}
+			if len(bounds) == 1 {
+				out = append(out, strconv.Itoa(start))
+				continue
+			}
+			end, err := parseStrictPort(bounds[1])
+			if err != nil || end < start {
+				return nil, fmt.Errorf("Invalid port range \"%s\". Use start-end within 1..65535 with start <= end.", token)
+			}
+			if start == end {
+				out = append(out, strconv.Itoa(start))
+			} else {
+				out = append(out, strconv.Itoa(start)+"-"+strconv.Itoa(end))
+			}
+		}
+	}
+	out = uniqueStrings(out)
+	if len(out) > 64 {
+		return nil, fmt.Errorf("At most 64 port entries are supported.")
+	}
+	return out, nil
+}
+
+func parseStrictPort(s string) (int, error) {
+	s = strings.TrimSpace(s)
+	p, err := strconv.Atoi(s)
+	if err != nil || p < 1 || p > 65535 || strconv.Itoa(p) != s {
+		return 0, fmt.Errorf("invalid port %q", s)
+	}
+	return p, nil
+}
+
+func normalizeZapretL7(raw []string) ([]string, error) {
+	out := []string{}
+	for _, entry := range raw {
+		for _, piece := range strings.Split(entry, ",") {
+			proto := strings.ToLower(strings.TrimSpace(piece))
+			if proto == "" {
+				continue
+			}
+			if _, ok := allowedZapretL7[proto]; !ok {
+				return nil, fmt.Errorf("Invalid Zapret L7 protocol \"%s\". Allowed: http, tls, quic, wireguard, dht, discord, stun, unknown.", proto)
+			}
+			out = append(out, proto)
+		}
+	}
+	return uniqueStrings(out), nil
+}
+
+func zapretL7MatchesNetwork(l7 []string, network string) bool {
+	allowTCP := network == "" || strings.Contains(network, "tcp")
+	allowUDP := network == "" || strings.Contains(network, "udp")
+	for _, proto := range l7 {
+		switch allowedZapretL7[proto] {
+		case "tcp":
+			if allowTCP {
+				return true
+			}
+		case "udp":
+			if allowUDP {
+				return true
+			}
+		case "both":
+			if allowTCP || allowUDP {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func deriveNetworkFromZapretL7(l7 []string) string {
+	hasTCP, hasUDP := false, false
+	for _, proto := range l7 {
+		switch allowedZapretL7[proto] {
+		case "tcp":
+			hasTCP = true
+		case "udp":
+			hasUDP = true
+		case "both":
+			hasTCP, hasUDP = true, true
+		}
+	}
+	switch {
+	case hasTCP && hasUDP:
+		return "tcp,udp"
+	case hasTCP:
+		return "tcp"
+	case hasUDP:
+		return "udp"
+	default:
+		return ""
+	}
+}
+
+func isZapretUDPOnlyRule(r Rule) bool {
+	if len(r.Domains)+len(r.IPs)+len(r.Sets) > 0 {
+		return false
+	}
+	if r.Network == "udp" {
+		return true
+	}
+	if r.Network == "" && len(r.ZapretL7) > 0 {
+		for _, proto := range r.ZapretL7 {
+			if allowedZapretL7[proto] != "udp" {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func validateZapretUDPArgs(args []string) error {
+	tcpOnlyDesync := map[string]bool{
+		"multisplit":    true,
+		"multidisorder": true,
+		"split":         true,
+		"split2":        true,
+		"disorder":      true,
+		"disorder2":     true,
+		"fakedsplit":    true,
+		"fakeddisorder": true,
+		"hostfakesplit": true,
+		"syndata":       true,
+	}
+	tcpOnlyFooling := map[string]bool{
+		"badseq":    true,
+		"md5sig":    true,
+		"datanoack": true,
+		"ts":        true,
+	}
+	for _, arg := range args {
+		allowed := strings.HasPrefix(arg, "--dpi-desync=") || strings.HasPrefix(arg, "--dpi-desync-")
+		if !allowed || len(arg) > 8192 || strings.ContainsAny(arg, "\x00\r\n") || strings.HasPrefix(arg, "--dpi-desync-fwmark") {
+			return fmt.Errorf("invalid or reserved zapretUdpArgs argument")
+		}
+		if strings.HasPrefix(arg, "--dpi-desync-split-") || strings.HasPrefix(arg, "--dpi-desync-badseq-") {
+			return fmt.Errorf("TCP-only flag %q is not allowed in zapretUdpArgs", arg)
+		}
+		if strings.HasPrefix(arg, "--dpi-desync=") {
+			for _, mode := range strings.Split(strings.TrimPrefix(arg, "--dpi-desync="), ",") {
+				if tcpOnlyDesync[strings.TrimSpace(mode)] {
+					return fmt.Errorf("TCP-only desync mode %q is not allowed in zapretUdpArgs", mode)
+				}
+			}
+		}
+		if strings.HasPrefix(arg, "--dpi-desync-fooling=") {
+			for _, mode := range strings.Split(strings.TrimPrefix(arg, "--dpi-desync-fooling="), ",") {
+				if tcpOnlyFooling[strings.TrimSpace(mode)] {
+					return fmt.Errorf("TCP-only fooling mode %q is not allowed in zapretUdpArgs", mode)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func zapretNonFilterArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "--filter-tcp=") || strings.HasPrefix(arg, "--filter-udp=") {
+			continue
+		}
+		out = append(out, arg)
+	}
+	return out
 }
 
 func normalizeDomain(raw string) (string, bool) {

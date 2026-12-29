@@ -153,56 +153,66 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 	hosts := []string{}
 	zapretIPs := []string{}
 	hasIPRules := false
-	addMatchTo := func(dst *[]any, domains, ips []string, key, target string) {
-		if len(domains) > 0 {
-			*dst = append(*dst, map[string]any{"type": "field", "domain": domains, key: target})
+	applyL4 := func(entry map[string]any, network, port string) {
+		if network != "" {
+			entry["network"] = network
 		}
-		if len(ips) > 0 {
-			hasIPRules = true
-			*dst = append(*dst, map[string]any{"type": "field", "ip": ips, key: target})
+		if port != "" {
+			entry["port"] = port
 		}
 	}
 
+	type compiledEntry struct {
+		ruleIndex int
+		action    string
+		key       string
+		target    string
+		domains   []string
+		ips       []string
+		network   string
+		port      string
+		pureL4    bool
+	}
+	emitSplit := func(dst *[]any, e compiledEntry, emitD, emitI bool) {
+		if emitD && len(e.domains) > 0 {
+			rule := map[string]any{"type": "field", "domain": e.domains, e.key: e.target}
+			applyL4(rule, e.network, e.port)
+			*dst = append(*dst, rule)
+		}
+		if emitI && len(e.ips) > 0 {
+			rule := map[string]any{"type": "field", "ip": e.ips, e.key: e.target}
+			applyL4(rule, e.network, e.port)
+			*dst = append(*dst, rule)
+		}
+	}
+	emitPureL4 := func(dst *[]any, e compiledEntry) {
+		rule := map[string]any{"type": "field", e.key: e.target}
+		applyL4(rule, e.network, e.port)
+		*dst = append(*dst, rule)
+	}
+
 	expand := compileExpander(db, c.Rules)
-	expanded := make([]struct{ domains, ips []string }, len(c.Rules))
-	firstIPRule := -1
-	lastProxyDomainAfterIP := -1
+	udpDesyncArgs := c.ZapretUDPArgs
+	if len(udpDesyncArgs) == 0 {
+		udpDesyncArgs = defaultZapretUDPArgs()
+	}
+	tcpDesyncArgs := zapretNonFilterArgs(c.ZapretArgs)
+	var l7Profiles, l4Profiles [][]string
+	profilePorts := map[string][]string{}
+	entries := make([]compiledEntry, 0, len(c.Rules))
+
 	for ruleIndex, r := range c.Rules {
 		domains, ips, err := ruleMatchesWith(r, expand)
 		if err != nil {
 			return Artifacts{}, err
 		}
-		expanded[ruleIndex].domains = domains
-		expanded[ruleIndex].ips = ips
-		if firstIPRule == -1 && len(ips) > 0 {
-			firstIPRule = ruleIndex
+		network := r.Network
+		port := strings.Join(r.Ports, ",")
+		if len(ips) > 0 {
+			hasIPRules = true
 		}
-		if firstIPRule >= 0 && r.Action == "proxy" && len(domains) > 0 {
-			lastProxyDomainAfterIP = ruleIndex
-		}
-	}
-
-	// Keep relative order among domain matches and among IP matches while
-	// ensuring no IP/geoip/mixed rule precedes any proxy domain rule under
-	// Xray's IPOnDemand strategy.
-	var hoistedDomains, deferredIPs []any
-	for ruleIndex, r := range c.Rules {
-		domains, ips := expanded[ruleIndex].domains, expanded[ruleIndex].ips
-		deferIPs := lastProxyDomainAfterIP >= 0 && ruleIndex >= firstIPRule && ruleIndex <= lastProxyDomainAfterIP
-		emit := func(key, target string) {
-			if !deferIPs {
-				addMatchTo(&rules, domains, ips, key, target)
-				return
-			}
-			addMatchTo(&hoistedDomains, domains, nil, key, target)
-			addMatchTo(&deferredIPs, nil, ips, key, target)
-			if ruleIndex == lastProxyDomainAfterIP {
-				rules = append(rules, hoistedDomains...)
-				rules = append(rules, deferredIPs...)
-			}
-		}
-		tag := r.Action
-		if tag == "proxy" && len(r.NodeRefs) > 1 {
+		key, target := "outboundTag", r.Action
+		if r.Action == "proxy" && len(r.NodeRefs) > 1 {
 			group := HealthGroup{Tag: fmt.Sprintf("__nadkop:rule-%d", ruleIndex), Mode: "priority", URL: DefaultProbeURL}
 			if r.Selection != nil {
 				group.Mode = r.Selection.Mode
@@ -215,23 +225,20 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 			}
 			monitor.Groups = append(monitor.Groups, group)
 			balancers = append(balancers, map[string]any{"tag": group.Tag, "selector": []string{"__nadkop:block"}, "strategy": map[string]any{"type": "random"}})
-			emit("balancerTag", group.Tag)
-			continue
-		}
-		if tag == "proxy" {
-			tag = r.Node
+			key, target = "balancerTag", group.Tag
+		} else if r.Action == "proxy" {
+			target = r.Node
 			if r.NodeRef != "" {
 				var found bool
-				tag, found = references[r.NodeRef]
+				target, found = references[r.NodeRef]
 				if !found {
 					return Artifacts{}, fmt.Errorf("selected server is missing from the subscription; its reference is retained")
 				}
-			} else if !tags[tag] && aliases[tag] != "" {
-				tag = aliases[tag]
+			} else if !tags[target] && aliases[target] != "" {
+				target = aliases[target]
 			}
-		}
-		if tag == "zapret" {
-			tag = "__nadkop:zapret"
+		} else if r.Action == "zapret" {
+			target = "__nadkop:zapret"
 			for _, d := range domains {
 				switch {
 				case strings.HasPrefix(d, "domain:"):
@@ -243,12 +250,161 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 				}
 			}
 			zapretIPs = append(zapretIPs, ips...)
+			portList := port
+			if portList == "" {
+				portList = "1-65535"
+			}
+			allowTCP := r.Network == "" || strings.Contains(r.Network, "tcp")
+			allowUDP := r.Network == "" || strings.Contains(r.Network, "udp")
+			if len(r.ZapretL7) > 0 {
+				var tcpL7, udpL7 []string
+				hasUnknown := false
+				for _, proto := range r.ZapretL7 {
+					switch allowedZapretL7[proto] {
+					case "tcp":
+						tcpL7 = append(tcpL7, proto)
+					case "udp":
+						udpL7 = append(udpL7, proto)
+					case "both":
+						hasUnknown = true
+					}
+				}
+				emitted := 0
+				if allowUDP && (len(udpL7) > 0 || hasUnknown) {
+					protos := append([]string{}, udpL7...)
+					if hasUnknown {
+						protos = append(protos, "unknown")
+					}
+					prof := []string{"--filter-udp=" + portList, "--filter-l7=" + strings.Join(protos, ",")}
+					prof = append(prof, udpDesyncArgs...)
+					l7Profiles = append(l7Profiles, prof)
+					profilePorts["udp"] = append(profilePorts["udp"], portList)
+					emitted++
+				}
+				if allowTCP && (len(tcpL7) > 0 || hasUnknown) {
+					protos := append([]string{}, tcpL7...)
+					if hasUnknown {
+						protos = append(protos, "unknown")
+					}
+					prof := []string{"--filter-tcp=" + portList, "--filter-l7=" + strings.Join(protos, ",")}
+					prof = append(prof, tcpDesyncArgs...)
+					l7Profiles = append(l7Profiles, prof)
+					profilePorts["tcp"] = append(profilePorts["tcp"], portList)
+					emitted++
+				}
+				if emitted == 0 {
+					return Artifacts{}, fmt.Errorf("Rule %s: selected Zapret L7 protocols do not match network %q", r.Name, r.Network)
+				}
+				if len(domains) == 0 && len(ips) == 0 && network == "" {
+					network = deriveNetworkFromZapretL7(r.ZapretL7)
+				}
+			} else if len(domains) == 0 && len(ips) == 0 {
+				if allowUDP {
+					prof := []string{"--filter-udp=" + portList}
+					prof = append(prof, udpDesyncArgs...)
+					l4Profiles = append(l4Profiles, prof)
+					profilePorts["udp"] = append(profilePorts["udp"], portList)
+				}
+				if allowTCP {
+					prof := []string{"--filter-tcp=" + portList}
+					prof = append(prof, tcpDesyncArgs...)
+					l4Profiles = append(l4Profiles, prof)
+					profilePorts["tcp"] = append(profilePorts["tcp"], portList)
+				}
+			}
 		}
-		if !tags[tag] {
-			return Artifacts{}, fmt.Errorf("unknown node %q", tag)
+		if key == "outboundTag" && !tags[target] {
+			return Artifacts{}, fmt.Errorf("unknown node %q", target)
 		}
-		emit("outboundTag", tag)
+		pureL4 := len(domains) == 0 && len(ips) == 0 && (network != "" || port != "")
+		if len(domains) == 0 && len(ips) == 0 && !pureL4 {
+			continue
+		}
+		entries = append(entries, compiledEntry{
+			ruleIndex: ruleIndex,
+			action:    r.Action,
+			key:       key,
+			target:    target,
+			domains:   domains,
+			ips:       ips,
+			network:   network,
+			port:      port,
+			pureL4:    pureL4,
+		})
 	}
+
+	// Fence-based IPOnDemand hoisting: segment rules by pure-L4 barriers L.
+	// Within each segment, hoist D/D_part ahead of I/I_part only when a proxy
+	// domain rule follows an I/I_part in that same segment. Never hoist across L.
+	flushSegment := func(seg []compiledEntry) {
+		firstIP := -1
+		lastProxyDomainAfterIP := -1
+		for i, e := range seg {
+			if firstIP == -1 && len(e.ips) > 0 {
+				firstIP = i
+			}
+			if firstIP >= 0 && e.action == "proxy" && len(e.domains) > 0 {
+				lastProxyDomainAfterIP = i
+			}
+		}
+		if lastProxyDomainAfterIP < 0 {
+			for _, e := range seg {
+				emitSplit(&rules, e, true, true)
+			}
+			return
+		}
+		var hoistedDomains, deferredIPs, trailing []any
+		for i, e := range seg {
+			if i < firstIP {
+				emitSplit(&rules, e, true, true)
+				continue
+			}
+			if i > lastProxyDomainAfterIP {
+				emitSplit(&trailing, e, true, true)
+				continue
+			}
+			emitSplit(&hoistedDomains, e, true, false)
+			emitSplit(&deferredIPs, e, false, true)
+		}
+		rules = append(rules, hoistedDomains...)
+		rules = append(rules, deferredIPs...)
+		rules = append(rules, trailing...)
+	}
+
+	var ipOnDemandRisk *IPOnDemandRisk
+	var segment []compiledEntry
+	var earliestIP *compiledEntry
+	firstBarrierRule := 0
+	for i := range entries {
+		e := entries[i]
+		if e.pureL4 {
+			if earliestIP == nil {
+				for j := range segment {
+					if len(segment[j].ips) > 0 {
+						candidate := segment[j]
+						earliestIP = &candidate
+						firstBarrierRule = e.ruleIndex + 1
+						break
+					}
+				}
+			}
+			flushSegment(segment)
+			segment = nil
+			emitPureL4(&rules, e)
+			continue
+		}
+		if earliestIP != nil && ipOnDemandRisk == nil && e.action == "proxy" && len(e.domains) > 0 {
+			ipOnDemandRisk = &IPOnDemandRisk{
+				IPRule:      earliestIP.ruleIndex + 1,
+				IPAction:    earliestIP.action,
+				ProxyRule:   e.ruleIndex + 1,
+				BarrierRule: firstBarrierRule,
+			}
+		}
+		segment = append(segment, e)
+	}
+	flushSegment(segment)
+
 	routing := map[string]any{"domainStrategy": "AsIs", "rules": rules}
 	if hasIPRules {
 		routing["domainStrategy"] = "IPOnDemand"
@@ -273,26 +429,40 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 	if len(hosts) > 0 {
 		hostText = strings.Join(hosts, "\n") + "\n"
 	}
+	// In nfqws, first matching profile wins. Emit in exact order:
+	// 1) L7 profiles, 2) --hostlist, 3) --ipset, 4) L4-only profiles.
 	args := []string{"--qnum=200", "--uid=2147483647:2147483647", "--dpi-desync-fwmark=0x40000000"}
-	if len(hosts) > 0 {
-		args = append(args, "--hostlist=/var/run/nadkop/current/zapret-hosts.txt")
-		args = append(args, c.ZapretArgs...)
-	}
-	if len(zapretIPs) > 0 {
-		if len(hosts) > 0 {
+	profileCount := 0
+	appendProfile := func(prof []string) {
+		if profileCount > 0 {
 			args = append(args, "--new")
 		}
-		args = append(args, "--ipset=/var/run/nadkop/current/zapret-ips.txt")
-		args = append(args, c.ZapretArgs...)
+		args = append(args, prof...)
+		profileCount++
+	}
+	for _, prof := range l7Profiles {
+		appendProfile(prof)
+	}
+	if len(hosts) > 0 {
+		prof := append([]string{"--hostlist=/var/run/nadkop/current/zapret-hosts.txt"}, c.ZapretArgs...)
+		appendProfile(prof)
+	}
+	if len(zapretIPs) > 0 {
+		prof := append([]string{"--ipset=/var/run/nadkop/current/zapret-ips.txt"}, c.ZapretArgs...)
+		appendProfile(prof)
+	}
+	for _, prof := range l4Profiles {
+		appendProfile(prof)
 	}
 	ipText := ""
 	if len(zapretIPs) > 0 {
 		ipText = strings.Join(zapretIPs, "\n") + "\n"
 	}
 	z, _ := json.MarshalIndent(args, "", "  ")
-	zapret := len(hosts)+len(zapretIPs) > 0
-	nft, input := networkNFT(c, zapret)
-	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, AutoUpdate: c.Updates.Auto, UpdateCheckHours: c.Updates.IntervalHours, GeoAutoUpdate: c.Geodata.AutoUpdate, GeoUpdateHours: c.Geodata.IntervalHours})
+	hasLegacyZapret := len(hosts)+len(zapretIPs) > 0
+	zapret := profileCount > 0
+	nft, input := networkNFTWithPlan(c, zapretNFTPlan{enabled: zapret, hasLegacy: hasLegacyZapret, profilePorts: profilePorts})
+	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, IPOnDemandRisk: ipOnDemandRisk, AutoUpdate: c.Updates.Auto, UpdateCheckHours: c.Updates.IntervalHours, GeoAutoUpdate: c.Geodata.AutoUpdate, GeoUpdateHours: c.Geodata.IntervalHours})
 	if err != nil {
 		return Artifacts{}, err
 	}

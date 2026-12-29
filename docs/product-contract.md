@@ -20,23 +20,60 @@ limitations. See [installation](install.md) for supported targets and
 ## Rules
 
 The first matching rule wins, except that when any active `proxy` domain rule
-follows an active IP/CIDR, `geoip:*`, or `mixed:*` rule, compilation emits all
-domain matches from the first IP rule through the last such `proxy` domain rule
-ahead of the IP matches in that span (preserving relative order among domain
-matches and among IP matches). Domains, IPs, and sets in one rule are alternatives.
-Domains are normalized to lowercase (stripping an optional `*.`, leading `.`,
-`domain:`, or trailing `.`) and match the domain itself plus all nested subdomains
-(`sub`, `sub.sub`, etc.) in both Xray (`domain:`) and Zapret hostlists;
-ASCII/punycode supported. IP/CIDR is normalized for IPv4/IPv6. Nested and repeated
-domains are allowed: a broad early rule may intentionally shadow a later one. In
-LuCI, arrows reorder rules.
+follows an active IP/CIDR, `geoip:*`, or `mixed:*` rule within the same segment
+(bounded by pure-L4 barrier rules), compilation emits all domain matches from the
+first IP rule through the last such `proxy` domain rule ahead of the IP matches
+in that segment (preserving relative order among domain matches and among IP
+matches). Pure-L4 rules (transport only, no `domains`/`ips`/`sets`) do not
+trigger `IPOnDemand` and act as hoisting barriers: compilation never hoists a
+domain rule across a pure-L4 barrier and instead emits an `IPOnDemandRisk`
+warning explaining that the barrier prevented hoisting.
+
+Rule matching semantics are `(domains OR ips OR sets) AND transport`. Optional
+transport fields are:
+- `network`: empty, `tcp`, `udp`, or `tcp,udp` (whitespace/order normalized).
+- `ports`: normalized, deduplicated port/range tokens within `1..65535` with
+  `start <= end` (e.g. `443`, `19294-19344`, `50000-65535`).
+- `zapretL7`: allowlist `http`, `tls`, `quic`, `wireguard`, `dht`, `discord`,
+  `stun`, `unknown` (active only when `action == "zapret"`, preserved inactive
+  when switching action).
+
+A rule may omit `domains`, `ips`, and `sets` if and only if transport is active.
+When splitting a rule with both `domains` and `ips` into separate Xray rules,
+`network` and `port` are copied into both emitted rules. Domains are normalized
+to lowercase (stripping an optional `*.`, leading `.`, `domain:`, or trailing `.`)
+and match the domain itself plus all nested subdomains (`sub`, `sub.sub`, etc.)
+in both Xray (`domain:`) and Zapret hostlists; ASCII/punycode supported.
+IP/CIDR is normalized for IPv4/IPv6. Nested and repeated domains are allowed: a
+broad early rule may intentionally shadow a later one. In LuCI, arrows reorder
+rules.
 
 `direct` uses a direct connection, `block` blocks, `proxy` uses
 the selected server or group. `zapret` uses a separate freedom outbound with
-mark 0x10000000. Plain direct and proxy sockets with Zapret present get
-0x20000000 and never enter its queue. Mark 0x40000000 excludes repeated
-nfqws packet processing. Custom sockopt bits are preserved; overlap
-with reserved bits is rejected, including nested settings.
+mark `0x10000000` (including pure-L4/L7 Zapret rules, which compile into Xray
+with `outboundTag: "__nadkop:zapret"`). Plain direct and proxy sockets with
+Zapret present get `0x20000000` and never enter its queue. Mark `0x40000000`
+excludes repeated nfqws packet processing. Custom sockopt bits are preserved;
+overlap with reserved bits is rejected, including nested settings.
+
+In `nfqws`, the first matching profile wins, so profiles are emitted in this
+exact order separated by `--new`: (1) L7 profiles (rules with `zapretL7`, no
+`--hostlist`/`--ipset`), (2) `--hostlist` profile (`zapret-hosts.txt` +
+`zapretArgs`), (3) `--ipset` profile (`zapret-ips.txt` + `zapretArgs`), and
+(4) L4-only profiles (transport-only Zapret rules without `zapretL7`, no
+`--hostlist`/`--ipset`). Optional `zapretUdpArgs` overrides the clean default
+UDP desync (`--dpi-desync=fake --dpi-desync-repeats=6`) for L4/L7 UDP profiles;
+TCP-only flags such as `multidisorder`, `multisplit`, `badseq`, and `md5sig`
+never leak into UDP profiles and are rejected in `zapretUdpArgs`.
+
+In `inet nadkop` `postrouting`, rules always match `oifname <wan>` and use the
+union of TCP/UDP ports from `zapretArgs` and all active L4/L7 Zapret profiles.
+When `transparent: true`, `postrouting` matches
+`meta mark & 0x70000000 == 0x10000000` so router (`0x0`), bypass (`0x20000000`),
+Podkop (`0x100000`), nfqws fake packets (`0x40000000`), and tuner probes
+(`0x28000000`) are isolated from `nfqws`. When `transparent: false` (SOCKS-only),
+legacy hostlist/ipset ports keep `meta mark & 0x60000000 == 0`, while pure-L4/L7
+profile ports strictly require `meta mark & 0x70000000 == 0x10000000`.
 
 A group has `block` selected before the first probe and when all its servers fail.
 A missing single nodeRef blocks applying; a missing group member
@@ -196,10 +233,13 @@ must not end up in reports.
 
 ## Inactive rule settings
 
-`conditions` separately enables `domains`, `ips`, and `sets`. Without the object,
-all legacy fields are active. Disabled values persist across save/reload but
-do not affect routing or geodatabase checks; re-enabling validates them again. An inactive VPN selection, its probe URL, and an inactive
-Zapret strategy persist too; the runtime uses only the active action.
+`conditions` separately enables `domains`, `ips`, `sets`, and optional
+`transport` (omitted/`null` means active for upgrade compatibility). Without
+the object, all legacy fields are active. Disabled values persist across
+save/reload but do not affect routing or geodatabase checks; re-enabling
+validates them again. An inactive VPN selection, its probe URL, inactive
+`zapretL7` protocols (when `action != "zapret"`), and an inactive Zapret
+strategy persist too; the runtime uses only the active action.
 
 Before saving, LuCI validates the draft via RPC validate without writing to disk.
 Stock DeviceSelects take OpenWrt Linux devices and serialize string names

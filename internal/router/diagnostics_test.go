@@ -254,3 +254,31 @@ func TestRuntimeDiagnosticsReflectIPOnDemandRisk(t *testing.T) {
 		})
 	}
 }
+
+func TestPureL4L7ZapretRunsNFQWSPreflight(t *testing.T) {
+	b := fixture(t)
+	if err := os.MkdirAll(b.runtime, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := `{"sources":[],"rules":[{"name":"Discord Voice","action":"zapret","zapretL7":["discord"],"ports":["50000-65535"]}],"wanInterface":"eth0"}`
+	if err := os.WriteFile(b.config, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var sawNFQWS bool
+	report := b.diagnose(context.Background(), func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		if filepath.Base(name) == "nfqws" {
+			sawNFQWS = true
+			joined := strings.Join(args, " ")
+			if args[0] != "--dry-run" || !strings.Contains(joined, "--filter-l7=discord") {
+				t.Fatalf("unexpected nfqws args: %v", args)
+			}
+		}
+		if filepath.Base(name) == "ubus" {
+			return []byte(`{}`), nil
+		}
+		return nil, nil
+	})
+	if !report.OK || !sawNFQWS {
+		t.Fatalf("expected OK report with nfqws preflight, got ok=%v saw=%v report=%+v", report.OK, sawNFQWS, report)
+	}
+}

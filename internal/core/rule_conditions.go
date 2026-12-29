@@ -1,10 +1,16 @@
 package core
 
 // Nil Conditions preserves compatibility: all existing matcher fields are active.
+// Nil Transport inside Conditions also means active, matching TransparentSettings.KillSwitch.
 type RuleConditions struct {
-	Domains bool `json:"domains"`
-	IPs     bool `json:"ips"`
-	Sets    bool `json:"sets"`
+	Domains   bool  `json:"domains"`
+	IPs       bool  `json:"ips"`
+	Sets      bool  `json:"sets"`
+	Transport *bool `json:"transport,omitempty"`
+}
+
+func (c RuleConditions) TransportEnabled() bool {
+	return c.Transport == nil || *c.Transport
 }
 
 func (r Rule) Active() Rule {
@@ -17,6 +23,11 @@ func (r Rule) Active() Rule {
 		}
 		if !r.Conditions.Sets {
 			r.Sets = nil
+		}
+		if !r.Conditions.TransportEnabled() {
+			r.Network = ""
+			r.Ports = nil
+			r.ZapretL7 = nil
 		}
 	}
 	r.Conditions = nil
@@ -33,6 +44,9 @@ func (r Rule) Active() Rule {
 			selection.URL = ""
 		}
 		r.Selection = &selection
+	}
+	if r.Action != "zapret" {
+		r.ZapretL7 = nil
 	}
 	return r
 }

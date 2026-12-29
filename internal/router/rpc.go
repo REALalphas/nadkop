@@ -509,11 +509,10 @@ func (b backend) prepareSteps(ctx context.Context, c core.Config, nodes []core.N
 	if err != nil {
 		return "", err
 	}
-	if report != nil {
-		if plan, planErr := readRuntime(dir); planErr == nil {
-			if warning := plan.IPOnDemandRisk.Warning(plan.Transparent); warning != "" {
-				report.warn("routes", fmt.Sprintf("Rules: %d. %s", len(c.Rules), warning))
-			}
+	plan, planErr := readRuntime(dir)
+	if report != nil && planErr == nil {
+		if warning := plan.IPOnDemandRisk.Warning(plan.Transparent); warning != "" {
+			report.warn("routes", fmt.Sprintf("Rules: %d. %s", len(c.Rules), warning))
 		}
 	}
 	if err = report.step("xray", "Configuration accepted", func() error {
@@ -524,7 +523,7 @@ func (b backend) prepareSteps(ctx context.Context, c core.Config, nodes []core.N
 	}); err != nil {
 		return "", err
 	}
-	if len(a.Hosts)+len(a.IPs) > 0 {
+	if (planErr == nil && plan.Zapret) || len(a.Hosts)+len(a.IPs) > 0 {
 		if err = report.step("nfqws", "nfqws is available", func() error {
 			return checkZapret(ctx, dir, run)
 		}); err != nil {
@@ -607,7 +606,8 @@ func (b backend) statusWith(ctx context.Context, run commandRunner, queuePath st
 	_, queueErr := os.Stat(queuePath)
 	zapretInfo, zapretErr := os.Stat(filepath.Join(b.runtime, "current", "zapret-hosts.txt"))
 	ipsetInfo, ipsetErr := os.Stat(filepath.Join(b.runtime, "current", "zapret-ips.txt"))
-	zapretRequired := zapretErr == nil && zapretInfo.Size() > 0 || ipsetErr == nil && ipsetInfo.Size() > 0
+	plan, planErr := readRuntime(filepath.Join(b.runtime, "current"))
+	zapretRequired := (planErr == nil && plan.Zapret) || zapretErr == nil && zapretInfo.Size() > 0 || ipsetErr == nil && ipsetInfo.Size() > 0
 	checks := b.runtimeChecks(ctx, run, running, zapretRequired, updated != 0, queuePath)
 	return map[string]any{"instances": running, "enabled": enabledErr == nil, "devices": devices, "generatedAt": updated, "queueAvailable": queueErr == nil, "zapretRequired": zapretRequired, "runtimeChecks": checks}
 }
