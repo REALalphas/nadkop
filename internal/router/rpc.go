@@ -513,6 +513,8 @@ func (b backend) prepareSteps(ctx context.Context, c core.Config, nodes []core.N
 	if report != nil && planErr == nil {
 		if warning := plan.IPOnDemandRisk.Warning(plan.Transparent); warning != "" {
 			report.warn("routes", fmt.Sprintf("Rules: %d. %s", len(c.Rules), warning))
+		} else if note := plan.DNSUpstreamNote(); note != "" {
+			report.detail("routes", fmt.Sprintf("Rules: %d. %s", len(c.Rules), note))
 		}
 	}
 	if err = report.step("xray", "Configuration accepted", func() error {

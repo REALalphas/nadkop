@@ -96,6 +96,8 @@ func (b backend) runtimeChecks(ctx context.Context, run commandRunner, instances
 	if err == nil {
 		if warning := plan.IPOnDemandRisk.Warning(plan.Transparent); warning != "" {
 			add("runtime-ipondemand", "Rule order and DNS", "warning", warning)
+		} else if note := plan.DNSUpstreamNote(); note != "" {
+			add("runtime-dns-upstream", "DNS upstream", "ok", note)
 		}
 	}
 	if podkop := detectPodkop(ctx, run); podkop.Present() {

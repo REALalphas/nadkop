@@ -248,4 +248,13 @@ func TestIPOnDemandRiskWarningDefensiveBoundary(t *testing.T) {
 	if got := valid.Warning(TransparentSettings{Enabled: true, DNSUpstream: "not-an-ip"}); !strings.Contains(got, "direct dnsUpstream (127.0.0.1)") {
 		t.Fatalf("invalid dnsUpstream was not sanitized: %q", got)
 	}
+	if got := valid.Warning(TransparentSettings{Enabled: true, DNSUpstream: "127.0.0.1", DNSUpstreamURL: "https+local://1.1.1.1/dns-query"}); !strings.Contains(got, "encrypted dnsUpstreamURL (https+local://1.1.1.1/dns-query)") || !strings.Contains(got, "fails closed") {
+		t.Fatalf("dnsUpstreamURL warning unexpected: %q", got)
+	}
+	if got := (RuntimeSettings{Transparent: TransparentSettings{Enabled: true, DNSUpstream: "127.0.0.1"}, HasIPRules: true}).DNSUpstreamNote(); !strings.Contains(got, "dnsUpstreamURL") || !strings.Contains(got, "127.0.0.1") {
+		t.Fatalf("expected non-intrusive DNS hint, got %q", got)
+	}
+	if got := (RuntimeSettings{Transparent: TransparentSettings{Enabled: true, DNSUpstream: "127.0.0.1", DNSUpstreamURL: "https://invalid.example/dns-query"}, HasIPRules: true}).DNSUpstreamNote(); got != "" {
+		t.Fatalf("invalid dnsUpstreamURL should not be echoed in note: %q", got)
+	}
 }

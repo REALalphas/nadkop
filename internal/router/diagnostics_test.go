@@ -282,3 +282,115 @@ func TestPureL4L7ZapretRunsNFQWSPreflight(t *testing.T) {
 		t.Fatalf("expected OK report with nfqws preflight, got ok=%v saw=%v report=%+v", report.OK, sawNFQWS, report)
 	}
 }
+
+func TestDiagnosticAndRuntimeDNSUpstreamNotes(t *testing.T) {
+	t.Run("routes-step-dns-notes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			cfg       string
+			wantState string
+			wantSub   string
+		}{
+			{
+				name:      "dns-upstream-url-fail-closed-note",
+				cfg:       `{"sources":[],"transparent":{"enabled":true,"interfaces":["br-lan"],"dnsUpstream":"127.0.0.1","dnsUpstreamURL":"https+local://1.1.1.1/dns-query"},"rules":[{"ips":["203.0.113.0/24"],"action":"direct"}]}`,
+				wantState: "ok",
+				wantSub:   "fails closed",
+			},
+			{
+				name:      "default-dns-with-ip-rules-hint",
+				cfg:       `{"sources":[],"transparent":{"enabled":true,"interfaces":["br-lan"],"dnsUpstream":"127.0.0.1"},"rules":[{"ips":["203.0.113.0/24"],"action":"direct"}]}`,
+				wantState: "ok",
+				wantSub:   "dnsUpstreamURL",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b := fixture(t)
+				if err := os.MkdirAll(b.runtime, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(b.config, []byte(tc.cfg), 0600); err != nil {
+					t.Fatal(err)
+				}
+				report := b.diagnose(context.Background(), func(_ context.Context, name string, _ ...string) ([]byte, error) {
+					if filepath.Base(name) == "ubus" {
+						return []byte(`{}`), nil
+					}
+					return nil, nil
+				})
+				if report.Steps[2].ID != "routes" || report.Steps[2].State != tc.wantState || !strings.Contains(report.Steps[2].Detail, tc.wantSub) {
+					t.Fatalf("unexpected routes step: %+v", report.Steps[2])
+				}
+				if report.Steps[3].ID != "xray" || report.Steps[3].State != "ok" {
+					t.Fatalf("expected xray step to pass after routes note: %+v", report.Steps[3])
+				}
+			})
+		}
+	})
+	t.Run("runtime-dns-upstream-check", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			runtimeJSON string
+			wantSub     string
+		}{
+			{
+				name:        "doh-fail-closed",
+				runtimeJSON: `{"transparent":{"enabled":true,"interfaces":["br-lan"],"port":12345,"dnsPort":1053,"dnsUpstream":"127.0.0.1","dnsUpstreamURL":"tls+local://9.9.9.9:853"},"socksPort":1080}`,
+				wantSub:     "fails closed",
+			},
+			{
+				name:        "default-dns-hint",
+				runtimeJSON: `{"transparent":{"enabled":true,"interfaces":["br-lan"],"port":12345,"dnsPort":1053,"dnsUpstream":"127.0.0.1"},"socksPort":1080,"hasIPRules":true}`,
+				wantSub:     "dnsUpstreamURL",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b := fixture(t)
+				current := filepath.Join(b.runtime, "current")
+				if err := os.MkdirAll(current, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(current, "xray.json"), []byte(`{}`), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(current, "runtime.json"), []byte(tc.runtimeJSON), 0600); err != nil {
+					t.Fatal(err)
+				}
+				run := func(_ context.Context, name string, args ...string) ([]byte, error) {
+					text := strings.Join(args, " ")
+					switch filepath.Base(name) {
+					case "ubus":
+						return []byte(`{"nadkop":{"instances":{"xray":{"running":true,"pid":1}}}}`), nil
+					case "nft":
+						if strings.Contains(text, "PodkopTable") {
+							return nil, errors.New("missing")
+						}
+						if strings.Contains(text, "fw4 input") {
+							return []byte(`iifname { "br-lan" } meta mark & 0x10000 == 0x10000 accept comment "nadkop-tproxy"`), nil
+						}
+						return []byte(`chain prerouting {}`), nil
+					case "ip":
+						if strings.Contains(text, "-j") && strings.Contains(text, "rule") {
+							return []byte(`[{"priority":10000,"table":"100","fwmark":"0x10000","fwmask":"0x10000"}]`), nil
+						}
+						if strings.Contains(text, "-j") && strings.Contains(text, "route") {
+							return []byte(`[{"table":100,"type":"local","dst":"default","dev":"lo"}]`), nil
+						}
+					}
+					return nil, nil
+				}
+				status := b.statusWith(context.Background(), run, filepath.Join(b.runtime, "missing-queue")).(map[string]any)
+				checks := status["runtimeChecks"].([]diagnosticStep)
+				var found *diagnosticStep
+				for i := range checks {
+					if checks[i].ID == "runtime-dns-upstream" {
+						found = &checks[i]
+					}
+				}
+				if found == nil || found.State != "ok" || !strings.Contains(found.Detail, tc.wantSub) {
+					t.Fatalf("expected runtime-dns-upstream containing %q, got %+v", tc.wantSub, checks)
+				}
+			})
+		}
+	})
+}
