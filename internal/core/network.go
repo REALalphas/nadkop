@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -45,15 +46,19 @@ type RuntimeSettings struct {
 }
 
 type IPOnDemandRisk struct {
-	IPRule    int    `json:"ipRule"`
-	IPAction  string `json:"ipAction"`
-	ProxyRule int    `json:"proxyRule"`
+	IPRule      int    `json:"ipRule"`
+	IPAction    string `json:"ipAction"`
+	ProxyRule   int    `json:"proxyRule"`
+	BarrierRule int    `json:"barrierRule,omitempty"`
 }
 
 // Warning returns a non-secret, actionable explanation when an IP-based rule
 // precedes a proxy domain rule under Xray's IPOnDemand strategy.
 func (r *IPOnDemandRisk) Warning(transparent TransparentSettings) string {
 	if r == nil || r.IPRule <= 0 || r.ProxyRule <= r.IPRule {
+		return ""
+	}
+	if r.BarrierRule != 0 && (r.BarrierRule <= r.IPRule || r.BarrierRule >= r.ProxyRule) {
 		return ""
 	}
 	switch r.IPAction {
@@ -70,6 +75,12 @@ func (r *IPOnDemandRisk) Warning(transparent TransparentSettings) string {
 		}
 		dnsDesc = fmt.Sprintf("direct dnsUpstream (%s)", upstream)
 		remediation = "Move proxy domain rules above IP rules, or configure dnsUpstream (or router dnsmasq) to use a trusted non-ISP/encrypted resolver."
+	}
+	if r.BarrierRule > 0 {
+		return fmt.Sprintf(
+			"Rule %d (%s IP/CIDR or geoip/mixed set) precedes proxy domain rule %d across pure-L4 barrier rule %d: Nadkop did not auto-hoist across the L4 barrier, so under IPOnDemand evaluating rule %d resolves later domains via %s, leaking hostnames to upstream/ISP DNS. %s",
+			r.IPRule, r.IPAction, r.ProxyRule, r.BarrierRule, r.IPRule, dnsDesc, remediation,
+		)
 	}
 	if r.IPAction == "direct" || r.IPAction == "zapret" {
 		return fmt.Sprintf(
@@ -187,8 +198,18 @@ func addTransparent(config map[string]any, c Config) {
 	}}
 }
 
+type zapretNFTPlan struct {
+	enabled      bool
+	hasLegacy    bool
+	profilePorts map[string][]string
+}
+
 func networkNFT(c Config, zapret bool) (string, string) {
-	if !c.Transparent.Enabled && !zapret {
+	return networkNFTWithPlan(c, zapretNFTPlan{enabled: zapret, hasLegacy: zapret})
+}
+
+func networkNFTWithPlan(c Config, plan zapretNFTPlan) (string, string) {
+	if !c.Transparent.Enabled && !plan.enabled {
 		return "", ""
 	}
 	var rules strings.Builder
@@ -233,29 +254,181 @@ func networkNFT(c Config, zapret bool) (string, string) {
 		// narrow exception is inserted into fw4 and restored by its include.
 		input = fmt.Sprintf("iifname %s meta mark & 0x10000 == 0x10000 accept comment \"nadkop-tproxy\"\n", interfaces)
 	}
-	if zapret {
+	if plan.enabled {
 		rules.WriteString(" chain postrouting {\n  type filter hook postrouting priority mangle; policy accept;\n")
-		filters := map[string]string{}
-		for _, arg := range c.ZapretArgs {
-			for _, protocol := range []string{"tcp", "udp"} {
-				if strings.HasPrefix(arg, "--filter-"+protocol+"=") {
-					filters[protocol] = strings.TrimPrefix(arg, "--filter-"+protocol+"=")
+		legacy := map[string]string{}
+		if plan.hasLegacy {
+			for _, arg := range c.ZapretArgs {
+				for _, protocol := range []string{"tcp", "udp"} {
+					if strings.HasPrefix(arg, "--filter-"+protocol+"=") {
+						legacy[protocol] = strings.TrimPrefix(arg, "--filter-"+protocol+"=")
+					}
 				}
 			}
+			if len(legacy) == 0 {
+				legacy = map[string]string{"tcp": "80,443", "udp": "443"}
+			}
 		}
-		if len(filters) == 0 {
-			filters = map[string]string{"tcp": "80,443", "udp": "443"}
+		emitQueueRule := func(markMatch, spec, protocol string) {
+			if match, err := portFilter(spec, protocol); err == nil {
+				fmt.Fprintf(&rules, "  oifname %q %s %s queue num 200 bypass\n", c.WANInterface, markMatch, match)
+			}
 		}
 		for _, protocol := range []string{"tcp", "udp"} {
-			if value, ok := filters[protocol]; ok {
-				match, _ := portFilter(value, protocol)
-				fmt.Fprintf(&rules, "  oifname %q meta mark & 0x60000000 == 0 %s queue num 200 bypass\n", c.WANInterface, match)
+			if c.Transparent.Enabled {
+				specs := make([]string, 0, 1+len(plan.profilePorts[protocol]))
+				if value, ok := legacy[protocol]; ok {
+					specs = append(specs, value)
+				}
+				specs = append(specs, plan.profilePorts[protocol]...)
+				if len(specs) == 0 {
+					continue
+				}
+				for _, spec := range mergePortSpecs(specs) {
+					emitQueueRule("meta mark & 0x70000000 == 0x10000000", spec, protocol)
+				}
+				continue
+			}
+			// SOCKS-only: preserve legacy 0x60000000 == 0 for hostlist/ipset ports
+			// and isolate pure-L4/L7 profile ports strictly to ZapretMark.
+			legacySpec := legacy[protocol]
+			if legacySpec != "" {
+				emitQueueRule("meta mark & 0x60000000 == 0", legacySpec, protocol)
+			}
+			if len(plan.profilePorts[protocol]) > 0 {
+				for _, spec := range subtractPortSpecs(mergePortSpecs(plan.profilePorts[protocol]), legacySpec) {
+					emitQueueRule("meta mark & 0x70000000 == 0x10000000", spec, protocol)
+				}
 			}
 		}
 		rules.WriteString(" }\n")
 	}
 	rules.WriteString("}\n")
 	return rules.String(), input
+}
+
+type portInterval struct{ start, end int }
+
+func parsePortIntervals(spec string) ([]portInterval, bool) {
+	if spec == "*" {
+		return []portInterval{{1, 65535}}, true
+	}
+	if strings.HasPrefix(spec, "~") || spec == "" {
+		return nil, false
+	}
+	out := []portInterval{}
+	for _, part := range strings.Split(spec, ",") {
+		bounds := strings.Split(strings.TrimSpace(part), "-")
+		if len(bounds) > 2 {
+			return nil, false
+		}
+		start, err := strconv.Atoi(bounds[0])
+		if err != nil || start < 1 || start > 65535 {
+			return nil, false
+		}
+		end := start
+		if len(bounds) == 2 {
+			end, err = strconv.Atoi(bounds[1])
+			if err != nil || end < start || end > 65535 {
+				return nil, false
+			}
+		}
+		out = append(out, portInterval{start, end})
+	}
+	return out, true
+}
+
+func formatPortIntervals(intervals []portInterval) string {
+	if len(intervals) == 0 {
+		return ""
+	}
+	sort.Slice(intervals, func(i, j int) bool {
+		if intervals[i].start != intervals[j].start {
+			return intervals[i].start < intervals[j].start
+		}
+		return intervals[i].end < intervals[j].end
+	})
+	merged := []portInterval{intervals[0]}
+	for _, cur := range intervals[1:] {
+		last := &merged[len(merged)-1]
+		if cur.start <= last.end+1 {
+			if cur.end > last.end {
+				last.end = cur.end
+			}
+		} else {
+			merged = append(merged, cur)
+		}
+	}
+	if len(merged) == 1 && merged[0].start == 1 && merged[0].end == 65535 {
+		return "*"
+	}
+	parts := make([]string, len(merged))
+	for i, iv := range merged {
+		if iv.start == iv.end {
+			parts[i] = strconv.Itoa(iv.start)
+		} else {
+			parts[i] = fmt.Sprintf("%d-%d", iv.start, iv.end)
+		}
+	}
+	return strings.Join(parts, ",")
+}
+
+func mergePortSpecs(specs []string) []string {
+	var intervals []portInterval
+	var passthrough []string
+	for _, spec := range specs {
+		if ivs, ok := parsePortIntervals(spec); ok {
+			intervals = append(intervals, ivs...)
+		} else if spec != "" {
+			passthrough = append(passthrough, spec)
+		}
+	}
+	out := uniqueStrings(passthrough)
+	if merged := formatPortIntervals(intervals); merged != "" {
+		if merged == "*" {
+			return []string{"*"}
+		}
+		out = append([]string{merged}, out...)
+	}
+	return out
+}
+
+func subtractPortSpecs(specs []string, coveredSpec string) []string {
+	if coveredSpec == "" {
+		return specs
+	}
+	covered, ok := parsePortIntervals(coveredSpec)
+	if !ok || len(covered) == 0 {
+		return specs
+	}
+	var out []string
+	for _, spec := range specs {
+		target, ok := parsePortIntervals(spec)
+		if !ok {
+			out = append(out, spec)
+			continue
+		}
+		for _, c := range covered {
+			var next []portInterval
+			for _, t := range target {
+				if c.end < t.start || c.start > t.end {
+					next = append(next, t)
+					continue
+				}
+				if t.start < c.start {
+					next = append(next, portInterval{t.start, c.start - 1})
+				}
+				if c.end < t.end {
+					next = append(next, portInterval{c.end + 1, t.end})
+				}
+			}
+			target = next
+		}
+		if formatted := formatPortIntervals(target); formatted != "" {
+			out = append(out, formatted)
+		}
+	}
+	return out
 }
 
 func portFilter(value, protocol string) (string, error) {

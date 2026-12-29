@@ -175,9 +175,10 @@ html:has(.nk-app){scrollbar-gutter:stable}
 .nk-app .nk-field-invalid textarea,.nk-app .nk-field-invalid input,.nk-app .nk-field-invalid select{border-color:var(--error-color-high,var(--error-color,#e05252))}
 .nk-app .nk-field-invalid .nk-set-choices{outline:1px solid var(--error-color-high,var(--error-color,#e05252));outline-offset:3px}
 
-.nk-app .nk-matcher-switches{display:flex;align-items:center;flex-wrap:wrap;gap:.5em}
-.nk-app .nk-matcher-switch{display:inline-flex;align-items:center;gap:.4em;margin:0;white-space:nowrap;cursor:pointer}
-.nk-app .nk-field-invalid .nk-matcher-switches{outline:1px solid var(--error-color-high,var(--error-color,#e05252));outline-offset:4px}
+.nk-app .nk-matcher-switches,.nk-app .nk-l7-chips{display:flex;align-items:center;flex-wrap:wrap;gap:.5em}
+.nk-app .nk-matcher-switch,.nk-app .nk-l7-chip{display:inline-flex;align-items:center;gap:.4em;margin:0;white-space:nowrap;cursor:pointer}
+.nk-app .nk-field-invalid .nk-matcher-switches,.nk-app .nk-field-invalid .nk-l7-chips{outline:1px solid var(--error-color-high,var(--error-color,#e05252));outline-offset:4px}
+.nk-app .nk-probe-hint{margin:.35em 0 .6em;max-width:48em;font-size:.92em;opacity:.85}
 
 .nk-app>.cbi-page-actions{margin-block-start:1.5em}
 .nk-app .nk-settings-section{margin-block:0 1.5em;min-width:0}

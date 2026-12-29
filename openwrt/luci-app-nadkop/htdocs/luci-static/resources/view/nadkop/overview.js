@@ -36,7 +36,7 @@ var fieldID = 0;
 function field(title, control, text) {
  var id = 'nk-field-' + (++fieldID);
  if (control.matches('input,textarea,select')) { control.id = id; control.setAttribute('aria-label', title); }
- return E('div', { 'class': 'cbi-value', 'data-rule-field':({'Domains':'domains','IP / CIDR':'ips','Sets':'sets','Action':'action','Condition':'matchers','Check URL':'url','Server selection':'selection'}[title]||null) }, [E('label', { 'class': 'cbi-value-title', 'for': control.id || null }, [
+ return E('div', { 'class': 'cbi-value', 'data-rule-field':({'Domains':'domains','IP / CIDR':'ips','Sets':'sets','Network':'network','Ports':'ports','Zapret L7 protocols':'zapretL7','Action':'action','Condition':'matchers','Check URL':'url','Server selection':'selection'}[title]||null) }, [E('label', { 'class': 'cbi-value-title', 'for': control.id || null }, [
   title, text ? help(title, text) : ''
  ]), E('div', { 'class': 'cbi-value-field' }, [control])]);
 }
@@ -85,6 +85,7 @@ return view.extend({
   var selectedRule = -1, poolQuery = '', poolSource = '', onlyPinned = false;
   config.sources = config.sources || []; config.rules = config.rules || [];
   config.zapretArgs = config.zapretArgs || [];
+  config.zapretUdpArgs = config.zapretUdpArgs || [];
   config.updates = config.updates || {};
 	config.transparent = config.transparent || { enabled:false, interfaces:[], ipv6:true, killSwitch:true };
 	function networkValue(key,value) { config.transparent[key]=value;changed(); }
@@ -361,6 +362,8 @@ return view.extend({
    E('div',{'class':'nk-toolbar'},[tuneStart,tuneCancel,tuneRefresh,tuneChoose]),tuneState,tuneProgress,tuneResults
   ]);
   var zapretEditor=area(config.zapretArgs.join('\n'),function(v){config.zapretArgs=v.split('\n').map(function(a){return a.trim();}).filter(Boolean);changed();paintActionCompatibility();},7);
+  var zapretUDPEditor=area(config.zapretUdpArgs.join('\n'),function(v){var args=v.split('\n').map(function(a){return a.trim();}).filter(Boolean);if(args.length)config.zapretUdpArgs=args;else delete config.zapretUdpArgs;changed();},3);
+  zapretUDPEditor.setAttribute('placeholder','--dpi-desync=fake\n--dpi-desync-repeats=6');
   tuneControls();
   var updateState=null,updatePending=false,updateRefreshing=false,updateRendered='';
   var updateStatusLine=E('p',{role:'status','aria-live':'polite'},['Version information has not been loaded yet.']);
@@ -643,8 +646,9 @@ return view.extend({
    clearDropState();
   }
   function ruleViewKey(rule, index) {
-   var signature = JSON.stringify([(rule.domains || []).slice().sort(),(rule.ips||[]).slice().sort(),(rule.sets||[]).slice().sort()]), occurrence = 0;
-   for (var n = 0; n < index; n++) if (JSON.stringify([(config.rules[n].domains || []).slice().sort(),(config.rules[n].ips||[]).slice().sort(),(config.rules[n].sets||[]).slice().sort()]) === signature) occurrence++;
+   function sig(r) { return JSON.stringify([(r.domains || []).slice().sort(),(r.ips||[]).slice().sort(),(r.sets||[]).slice().sort(),r.network||'',(r.ports||[]).slice().sort(),(r.zapretL7||[]).slice().sort()]); }
+   var signature = sig(rule), occurrence = 0;
+   for (var n = 0; n < index; n++) if (sig(config.rules[n]) === signature) occurrence++;
    return signature + ':' + occurrence;
   }
   function ruleView(rule) {
@@ -759,9 +763,26 @@ return view.extend({
     if (probeQueue.indexOf(rule)<0) probeQueue.push(rule); runProbeQueue();
    },delay || 0);
   }
+  var zapretL7Protocols = ['http', 'tls', 'quic', 'wireguard', 'dht', 'discord', 'stun', 'unknown'];
+  var zapretL7UDPOnly = { quic: true, wireguard: true, dht: true, discord: true, stun: true };
+  function ruleHasActiveTransport(rule, action) {
+   var conditions = ruleMatchers(rule);
+   if (!conditions.transport) return false;
+   var effectiveAction = action || rule.action;
+   return !!(rule.network || (rule.ports && rule.ports.length) || (effectiveAction === 'zapret' && rule.zapretL7 && rule.zapretL7.length));
+  }
+  function isZapretUDPOnlyRule(rule) {
+   var conditions = ruleMatchers(rule);
+   if (['domains','ips','sets'].some(function(key){return conditions[key]&&(rule[key]||[]).length;})) return false;
+   if (!conditions.transport) return false;
+   if (rule.network === 'udp') return true;
+   if (!rule.network && (rule.zapretL7 || []).length) return rule.zapretL7.every(function(p){return !!zapretL7UDPOnly[p];});
+   return false;
+  }
   function actionReason(rule,action) {
    if(action!=='zapret')return '';
-   if(!/^[a-zA-Z0-9_.:-]{1,15}$/.test(config.wanInterface||'')||!(config.zapretArgs||[]).length)return 'For Zapret, specify the WAN device and strategy in settings.';
+   if(!/^[a-zA-Z0-9_.:-]{1,15}$/.test(config.wanInterface||''))return 'For Zapret, specify the WAN device in settings.';
+   if(!(config.zapretArgs||[]).length&&!isZapretUDPOnlyRule(rule))return 'For Zapret, specify the WAN device and strategy in settings.';
    if(!ruleMatchers(rule).sets||!(rule.sets||[]).length)return '';
    return zapretSetReason(rule.sets);
   }
@@ -804,8 +825,9 @@ return view.extend({
   function actionNotice(rule) {return (rule.action==='zapret'?actionReason(rule,'zapret'):'')||matcherReason(rule,'sets');}
   function ruleIssue(rule) {
    var conditions=ruleMatchers(rule);
-   if(!['domains','ips','sets'].some(function(key){return conditions[key]&&(rule[key]||[]).length;}))
-    return {field:'matchers',message:'No match target specified. Add a domain, IP/CIDR, or set — any single field is enough.'};
+   var hasTarget=['domains','ips','sets'].some(function(key){return conditions[key]&&(rule[key]||[]).length;});
+   if(!hasTarget&&!ruleHasActiveTransport(rule))
+    return {field:'matchers',message:'No match target specified. Add a domain, IP/CIDR, set, or transport filter — any single field is enough.'};
    if(rule.action==='proxy'&&!rule.node&&!ruleRefs(rule).length)
     return {field:'action',message:'For the "VPN" action, select a connection with the "Select server" button.'};
    var items=geoCatalogue&&geoCatalogue.items;
@@ -838,7 +860,10 @@ return view.extend({
   }
   function revealRuleError(index) {
    var rule=config.rules[index];if(!rule)return;
-   ruleView(rule).collapsed=false;var issue=ruleIssue(rule);if(issue&&['domains','ips','sets'].indexOf(issue.field)>=0){ruleMatchers(rule)[issue.field]=true;if(ruleView(rule).validation)ruleView(rule).validation.signature=JSON.stringify(rule);}rememberRuleViews();rules();
+   ruleView(rule).collapsed=false;var issue=ruleIssue(rule);
+   if(issue&&['domains','ips','sets'].indexOf(issue.field)>=0){ruleMatchers(rule)[issue.field]=true;if(ruleView(rule).validation)ruleView(rule).validation.signature=JSON.stringify(rule);}
+   if(issue&&['network','ports','zapretL7','transport'].indexOf(issue.field)>=0){ruleMatchers(rule).transport=true;if(ruleView(rule).validation)ruleView(rule).validation.signature=JSON.stringify(rule);}
+   rememberRuleViews();rules();
    var tab=root.querySelector('#nadkop-tab-rules');if(tab)tab.click();
    setTimeout(function(){
     var section=ruleBox.querySelector('[data-rule-index="'+index+'"]');if(!section)return;
@@ -941,14 +966,7 @@ return view.extend({
     label: 'Loyalsoldier (default, global)',
     geositeURL: 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat',
     geoipURL: 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat',
-    note: '~12.2 + 16.1 MiB. Includes geosite:discord (28 domains), youtube, telegram, google-gemini, geoip:ru. No geoip:discord (Discord voice UDP uses IP ranges).'
-   },
-   {
-    id: 'loyalsoldier-2capy',
-    label: 'Loyalsoldier + 2capyvpn GeoIP (adds geoip:discord)',
-    geositeURL: 'https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat',
-    geoipURL: 'https://github.com/spanchy/2capyvpn-geoip/releases/latest/download/geoip.dat',
-    note: '~12.2 + 1.7 MiB. Adds geoip:discord (10 CIDRs, includes shared Cloudflare/GCP ranges), telegram, openai, meta, roblox. Drops geoip:ru and country sets.'
+    note: '~12.2 + 16.1 MiB. Includes geosite:discord (28 domains), youtube, telegram, google-gemini, geoip:ru, and country sets. Use rule L4/L7 fields for Discord voice UDP ranges.'
    },
    {
     id: 'geo-slim',
@@ -1197,18 +1215,39 @@ return view.extend({
    ].filter(Boolean);
    domReplace(geoSettingsBox,children);
   }
+  var probePresets = [
+   ['https://connectivitycheck.gstatic.com/generate_204', 'Connectivity check (gstatic 204 — default)'],
+   ['https://www.cloudflare.com/cdn-cgi/trace', 'Cloudflare trace (200)'],
+   ['https://aistudio.google.com/', 'Google AI Studio'],
+   ['https://gemini.google.com/', 'Gemini'],
+   ['https://chatgpt.com/', 'OpenAI (ChatGPT)']
+  ];
+  function isRegionSensitiveRule(rule) {
+   var conditions = ruleMatchers(rule);
+   var setRe = /:(?:google(?:-gemini)?|openai|anthropic|ai|gemini|chatgpt|claude|netflix|spotify|disney|hulu|primevideo|youtube)(?:@|$)/i;
+   if (conditions.sets && (rule.sets || []).some(function(s) { return setRe.test(s); })) return true;
+   var domRe = /(?:^|\.)(?:googleapis\.com|google\.com|gemini\.google\.com|aistudio\.google\.com|antigravity\.google|openai\.com|chatgpt\.com|anthropic\.com|claude\.ai|netflix\.com|spotify\.com)$/i;
+   return !!(conditions.domains && (rule.domains || []).some(function(d) { return domRe.test(d); }));
+  }
   function ruleMatchers(rule) {
    var state=ruleView(rule);
    if(!state.matchers) {
-    state.matchers=rule.conditions||{};
-    if(!rule.conditions)['domains','ips','sets'].forEach(function(key){state.matchers[key]=!!(rule[key]||[]).length;});
+    var existing=rule.conditions;
+    state.matchers=existing||{};
+    var hasTransport=!!(rule.network||(rule.ports&&rule.ports.length)||(rule.action==='zapret'&&rule.zapretL7&&rule.zapretL7.length));
+    if(!existing) {
+     ['domains','ips','sets'].forEach(function(key){state.matchers[key]=!!(rule[key]||[]).length;});
+     state.matchers.transport=hasTransport;
+    } else if(typeof state.matchers.transport!=='boolean') {
+     state.matchers.transport=hasTransport;
+    }
     rule.conditions=state.matchers;
    }
    return state.matchers;
   }
   function matcherSwitches(rule,index) {
-   var enabled=ruleMatchers(rule),state=ruleView(rule);
-   return field('Condition',E('div',{'class':'nk-matcher-switches'},[['domains','Domains'],['ips','IP / CIDR'],['sets','Sets']].map(function(item){
+   var enabled=ruleMatchers(rule);
+   return field('Condition',E('div',{'class':'nk-matcher-switches'},[['domains','Domains'],['ips','IP / CIDR'],['sets','Sets'],['transport','Transport']].map(function(item){
     var key=item[0],id='nk-matcher-'+index+'-'+key;
     return E('button',{type:'button',id:id,'class':'cbi-button '+(enabled[key]?'cbi-button-action is-active':'cbi-button-neutral')+' nk-action nk-matcher-switch',
      'data-matcher-key':key,disabled:matcherReason(rule,key)?'':null,title:matcherReason(rule,key),'aria-pressed':String(enabled[key]),'aria-controls':'nk-matcher-field-'+index+'-'+key,
@@ -1223,6 +1262,38 @@ return view.extend({
 
   function matcherField(rule,index,key,control) {
    control.id='nk-matcher-field-'+index+'-'+key;control.hidden=!ruleMatchers(rule)[key];return control;
+  }
+  function portsEditor(rule) {
+   var editor=input((rule.ports||[]).join(', '),function(value){
+    var list=value.split(/[\s,]+/).filter(Boolean);
+    if(list.length)rule.ports=list;else delete rule.ports;
+    changed();
+   });
+   editor.setAttribute('placeholder','443, 19294-19344, 50000-65535');
+   editor.addEventListener('blur',function(){
+    var list=editor.value.split(/[\s,]+/).filter(Boolean);
+    var seen={},norm=[];
+    list.forEach(function(p){if(!seen[p]){seen[p]=true;norm.push(p);}});
+    if(norm.length)rule.ports=norm;else delete rule.ports;
+    editor.value=norm.join(', ');
+   });
+   return editor;
+  }
+  function zapretL7Editor(rule,index) {
+   var selected=rule.zapretL7||[];
+   return E('div',{'class':'nk-l7-chips'},zapretL7Protocols.map(function(proto){
+    var active=selected.indexOf(proto)>=0;
+    return E('button',{type:'button','class':'cbi-button '+(active?'cbi-button-action is-active':'cbi-button-neutral')+' nk-action nk-l7-chip',
+     'data-l7-proto':proto,'aria-pressed':String(active),
+     click:function(){
+      var cur=(rule.zapretL7||[]).slice(),idx=cur.indexOf(proto);
+      if(idx>=0)cur.splice(idx,1);else cur.push(proto);
+      if(cur.length)rule.zapretL7=cur;else delete rule.zapretL7;
+      changed();rules();
+      var btn=ruleBox.querySelector('[data-rule-index="'+index+'"] [data-l7-proto="'+proto+'"]');
+      if(btn)btn.focus({preventScroll:true});
+     }},[proto]);
+   }));
   }
   function domainEditor(rule) {
    var editor = area((rule.domains || []).join('\n'),function(value) {rule.domains=words(value);changed();},3);
@@ -1291,8 +1362,20 @@ return view.extend({
      ['priority','By availability: 1 → last'],['ping','Ping test'],['url','URL test']
     ],function(value){r.selection=r.selection||{};r.selection.mode=value;if(value==='url'&&!r.selection.url)r.selection.url='https://connectivitycheck.gstatic.com/generate_204';changed();rules();checkRule(r);}),
      'First available (switches down after 2 failed checks) or fastest server. For geo-restricted services, use priority order with supported regions or URL test.') : '';
-    var testURL = chosen.length>1 && r.selection && r.selection.mode==='url' ? field('Check URL',input(r.selection.url || '',function(value){r.selection.url=value;changed();checkRule(r,600);},'url'),
-     'Must return HTTP 2xx without redirect; use a region-aware endpoint to exclude geo-blocked exits.') : '';
+    var pingHint = chosen.length>1 && ((r.selection || {}).mode === 'ping') && isRegionSensitiveRule(r)
+     ? E('p',{'class':'cbi-value-description nk-probe-hint'},['Hint: Ping test selects the lowest-latency exit regardless of region. For region-sensitive sets or services, consider priority order (with supported exit regions only) or URL test with a custom region-aware check URL.'])
+     : '';
+    var testURL = '';
+    var probePresetRow = '';
+    if (chosen.length>1 && r.selection && r.selection.mode==='url') {
+     var curURL = r.selection.url || '';
+     var urlInput = input(curURL,function(value){r.selection.url=value;changed();checkRule(r,600);if(presetSel){var matched=probePresets.find(function(p){return p[0]===value.trim();});presetSel.value=matched?matched[0]:'';}},'url');
+     var presetSel = select(probePresets.some(function(p){return p[0]===curURL;})?curURL:'',
+      probePresets.concat([['','Custom URL']]),
+      function(value){if(!value)return;r.selection.url=value;urlInput.value=value;changed();checkRule(r,200);});
+     probePresetRow = field('Check URL preset', presetSel, 'Optional preset URL. The default connectivity check (gstatic 204) verifies reachability only, not exit region.');
+     testURL = field('Check URL', urlInput, 'Must return HTTP 2xx without redirect; use a region-aware endpoint to exclude geo-blocked exits.');
+    }
     var addServer = E('button', { type:'button', 'class':'cbi-button cbi-button-neutral nk-action', 'data-choose-rule':String(i),
      click:function() { chooseRule(i); } }, [picker.icon('server'), chosen.length ? 'Add server' : 'Select server']);
     var refreshServers=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-action nk-server-refresh',
@@ -1308,6 +1391,14 @@ return view.extend({
       serverToolbar = selection;
      } else serverToolbar = E('div', { 'class':'nk-server-toolbar nk-server-toolbar-single' }, [serverButtons]);
     }
+    var transportBox = matcherField(r,i,'transport',E('div',{'class':'nk-transport-fields'},[
+     field('Network', select(r.network||'', [['','Any (TCP + UDP)'],['tcp','TCP only'],['udp','UDP only'],['tcp,udp','TCP + UDP']], function(value){
+      if(value)r.network=value;else delete r.network;
+      changed();paintActionCompatibility();
+     }), 'Optional L4 protocol filter combined with AND against destination matchers (domains/IPs/sets).'),
+     field('Ports', portsEditor(r), 'Optional port or range list (comma/space separated, e.g. 443, 19294-19344, 50000-65535).'),
+     r.action==='zapret' ? field('Zapret L7 protocols', zapretL7Editor(r,i), 'Active only for the Zapret action. Selected protocols emit top-priority nfqws --filter-l7 profiles without hostlist/ipset.') : ''
+    ].filter(Boolean)));
 
     return E('section', { 'class': 'cbi-section nk-rule', 'data-rule-index': String(i),
      dragover: function(ev) { if (!busy) { picker.allowDrop(ev); if (ev.defaultPrevented) ev.currentTarget.classList.add('is-over'); } },
@@ -1341,7 +1432,7 @@ return view.extend({
      E('div', { 'class':'nk-rule-body', id:'nk-rule-body-' + i, hidden:state.collapsed ? '' : null }, [
      matcherSwitches(r,i),
      matcherField(r,i,'domains',field('Domains', domainEditor(r), 'Domains or links, one per line. All nested subdomains (sub, sub.sub, etc.) are included automatically; *.example.com, .example.com, and domain:example.com normalize to example.com.')),
-     matcherField(r,i,'ips',field('IP / CIDR',ipEditor(r))),matcherField(r,i,'sets',geoRuleField(r)),
+     matcherField(r,i,'ips',field('IP / CIDR',ipEditor(r))),matcherField(r,i,'sets',geoRuleField(r)),transportBox,
      field('Action', E('div', { 'class': 'nk-rule-actions' }, [['direct', 'Direct'], ['zapret', 'Zapret'], ['proxy', 'VPN'], ['block', 'Block']].map(function(action) {
       var control = E('button', { type: 'button', 'data-rule-action':action[0],disabled:actionReason(r,action[0])?'':null,title:actionReason(r,action[0]), 'class': 'cbi-button ' + (r.action === action[0] ? 'cbi-button-action' : 'cbi-button-neutral') + ' nk-action' + (r.action === action[0] ? ' is-active' : ''),
        'aria-pressed': r.action === action[0] ? 'true' : 'false', click: function() {
@@ -1357,8 +1448,8 @@ return view.extend({
        ]),E('span',{id:'nk-zapret-help-'+i,hidden:''},[actionReason(r,'zapret')])]);
      }))),
      E('p',{'class':'nk-action-reason',id:'nk-action-reason-'+i,hidden:!actionNotice(r)?'':null},[actionNotice(r)]),
-     serverToolbar, testURL, drop
-     ])
+     serverToolbar, pingHint, probePresetRow, testURL, drop
+     ].filter(Boolean))
     ]);
    }));
    paintActionCompatibility();if(validationAttempted)paintRuleErrors();
@@ -1431,6 +1522,7 @@ return view.extend({
     settingsSection('Zapret','Used only in rules with the "Zapret" action.',[
      settingField('Internet uplink device',deviceSelector('wan_device',config.wanInterface||'',false,function(v){config.wanInterface=v;changed();paintActionCompatibility();}), 'Select the WAN device the router uses to reach the internet.'),
      settingField('Zapret strategy',zapretEditor, 'nfqws parameters for your provider: one argument per line.'),
+     settingField('Zapret UDP strategy (L4/L7)',zapretUDPEditor, 'Optional override for L4/L7 UDP nfqws profiles (default: --dpi-desync=fake and --dpi-desync-repeats=6). TCP-only flags like multidisorder, badseq, and md5sig are rejected.'),
      tuneBox
     ]),
     E('details',{'class':'nk-settings-section'},[E('summary',{},['Routing databases']),geoSettingsBox]),
