@@ -10,8 +10,8 @@
 
 var api = {};
 [['get', []], ['validate',['config']], ['status', []], ['identity', []], ['save', ['config', 'nodes', 'revision']],
- ['geodata', ['set', 'query', 'offset', 'limit']], ['updategeo', ['geodata', 'action']], ['update', ['action']], ['probe', ['refs', 'mode', 'url']], ['zaprettune', ['action','wan','targets','protocols','revision','job','strategy']], ['import', ['content']], ['addsource', ['content', 'revision', 'options']], ['nodes', []], ['check', []], ['service', ['action']]].forEach(function(m) {
- api[m[0]] = rpc.declare({ object: 'nadkop', method: m[0], params: m[1], expect: { '': {} }, nobatch: m[0] === 'probe' || m[0] === 'zaprettune' || m[0] === 'update', reject: true });
+ ['geodata', ['set', 'query', 'offset', 'limit']], ['updategeo', ['geodata', 'action']], ['update', ['action']], ['probe', ['refs', 'mode', 'url']], ['check_exit', ['refs', 'mode', 'url']], ['test_dns', ['url', 'upstream', 'ipv6']], ['zaprettune', ['action','wan','targets','protocols','revision','job','strategy']], ['import', ['content']], ['addsource', ['content', 'revision', 'options']], ['nodes', []], ['check', []], ['service', ['action']]].forEach(function(m) {
+ api[m[0]] = rpc.declare({ object: 'nadkop', method: m[0], params: m[1], expect: { '': {} }, nobatch: m[0] === 'probe' || m[0] === 'check_exit' || m[0] === 'test_dns' || m[0] === 'zaprettune' || m[0] === 'update', reject: true });
 });
 
 function checked(promise) {
@@ -791,6 +791,237 @@ return view.extend({
     if (probeQueue.indexOf(rule)<0) probeQueue.push(rule); runProbeQueue();
    },delay || 0);
   }
+  var dnsUpstreamPresets = [
+   ['', 'Router default (127.0.0.1 — local/ISP DNS)'],
+   ['https+local://1.1.1.1/dns-query', 'Cloudflare DoH (1.1.1.1)'],
+   ['tls+local://1.1.1.1:853', 'Cloudflare DoT (1.1.1.1:853)'],
+   ['https+local://9.9.9.9/dns-query', 'Quad9 DoH (9.9.9.9)'],
+   ['https+local://94.140.14.14/dns-query', 'AdGuard DoH (94.140.14.14)']
+  ];
+  function isPresetDNSURL(value) {
+   return dnsUpstreamPresets.some(function(item) { return item[0] === value; });
+  }
+  function dnsUpstreamEditor() {
+   var savedURL = (config.transparent.dnsUpstreamURL || '').trim();
+   var isCustom = savedURL !== '' && !isPresetDNSURL(savedURL);
+   var testSeq = 0;
+   var statusEl = E('small', { 'class': 'nk-probe-result nk-dns-test-status', role: 'status', 'aria-live': 'polite', 'data-state': 'idle' });
+   var customInput = input(isCustom ? savedURL : '', function(v) {
+    resetStatus();
+    if (presetSel.value === '__custom__') networkValue('dnsUpstreamURL', v);
+   });
+   customInput.setAttribute('placeholder', 'https+local://1.1.1.1/dns-query');
+   customInput.setAttribute('aria-label', 'Custom encrypted DNS upstream URL');
+   customInput.hidden = !isCustom;
+   function resetStatus() {
+    testSeq++;
+    statusEl.setAttribute('data-state', 'idle');
+    statusEl.title = '';
+    domReplace(statusEl, []);
+    testBtn.disabled = false;
+    testBtn.setAttribute('aria-busy', 'false');
+   }
+   function currentDNSURL() {
+    return presetSel.value === '__custom__' ? (customInput.value || '').trim() : presetSel.value;
+   }
+   var presetSel = select(isCustom ? '__custom__' : savedURL,
+    dnsUpstreamPresets.concat([['__custom__', 'Custom URL...']]),
+    function(value) {
+     resetStatus();
+     if (value === '__custom__') {
+      customInput.hidden = false;
+      networkValue('dnsUpstreamURL', customInput.value || '');
+      customInput.focus();
+     } else {
+      customInput.hidden = true;
+      networkValue('dnsUpstreamURL', value);
+     }
+    });
+   var testBtn = E('button', {
+    type: 'button',
+    'class': 'cbi-button cbi-button-neutral nk-action nk-dns-test',
+    'aria-busy': 'false',
+    click: function() {
+     var target = currentDNSURL();
+     if (presetSel.value === '__custom__' && !target) {
+      resetStatus();
+      var emptyMsg = 'Enter a custom https+local:// or tls+local:// URL';
+      statusEl.setAttribute('data-state', 'error');
+      statusEl.title = emptyMsg;
+      domReplace(statusEl, [picker.icon('circle-x'), document.createTextNode(emptyMsg)]);
+      customInput.focus();
+      return;
+     }
+     var seq = ++testSeq;
+     var upstream = (config.transparent.dnsUpstream || '127.0.0.1').trim();
+     var allowIPv6 = !!config.transparent.ipv6;
+     testBtn.disabled = true;
+     testBtn.setAttribute('aria-busy', 'true');
+     statusEl.setAttribute('data-state', 'pending');
+     statusEl.title = '';
+     domReplace(statusEl, [picker.icon('loader-circle'), document.createTextNode('Testing…')]);
+     api.test_dns(target, upstream, allowIPv6).then(function(res) {
+      if (seq !== testSeq || !statusEl.isConnected) return;
+      if (res && res.ok) {
+       statusEl.setAttribute('data-state', 'ok');
+       statusEl.title = (target ? '' : (upstream + ':53 · ')) + (res.answersCount || 0) + ((res.answersCount === 1) ? ' answer' : ' answers');
+       domReplace(statusEl, [picker.icon('circle-check'), document.createTextNode('OK · ' + (res.latencyMs || 0) + ' ms')]);
+      } else {
+       var errText = (res && res.error) || 'DNS test failed';
+       statusEl.setAttribute('data-state', 'error');
+       statusEl.title = errText;
+       domReplace(statusEl, [picker.icon('circle-x'), document.createTextNode(errText)]);
+      }
+     }).catch(function(err) {
+      if (seq !== testSeq || !statusEl.isConnected) return;
+      var msg = (err && err.message) || String(err || 'DNS test failed');
+      statusEl.setAttribute('data-state', 'error');
+      statusEl.title = msg;
+      domReplace(statusEl, [picker.icon('circle-x'), document.createTextNode(msg)]);
+     }).finally(function() {
+      if (seq !== testSeq) return;
+      testBtn.disabled = false;
+      testBtn.setAttribute('aria-busy', 'false');
+     });
+    }
+   }, [picker.icon('refresh-cw'), 'Test DNS']);
+   presetSel.setAttribute('aria-label', 'Encrypted DNS upstream URL');
+   return E('div', { 'class': 'nk-dns-preset' }, [
+    E('div', { 'class': 'nk-dns-preset-row' }, [presetSel, testBtn, statusEl]),
+    customInput
+   ]);
+  }
+  function openExitCheckModal(servers, title) {
+   var targets = (servers || []).filter(function(s) { return s && s.id; });
+   if (!targets.length) return;
+   var closed = false, running = false;
+   var statusLine = E('p', { 'class': 'nk-exit-status', role: 'status', 'aria-live': 'polite' });
+   var urlInput = E('input', {
+    type: 'url',
+    'class': 'cbi-input-text',
+    placeholder: 'https://example.com',
+    'aria-label': 'URL to test through selected server',
+    keydown: function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); runCheck('url'); } }
+   });
+   var rowEls = {};
+   var listEl = E('ul', { 'class': 'nk-exit-list' }, targets.map(function(server) {
+    var outcome = E('div', { 'class': 'nk-exit-outcome', 'data-state': 'idle' });
+    rowEls[server.id] = outcome;
+    var region = picker.country(server);
+    return E('li', { 'class': 'nk-exit-item' }, [
+     E('span', { 'class': 'nk-exit-server' }, [
+      picker.flag(region, config.picker.emojiStyle),
+      E('span', {}, [server.name || server.tag || server.id])
+     ]),
+     outcome
+    ]);
+   }));
+   function isClosed() { return closed || !listEl.isConnected; }
+   function setBusy(state) {
+    running = state;
+    exitBtn.disabled = state;
+    urlBtn.disabled = state;
+    exitBtn.setAttribute('aria-busy', String(state));
+    urlBtn.setAttribute('aria-busy', String(state));
+   }
+   function renderOutcome(el, mode, res, errMsg) {
+    if (errMsg) {
+     el.setAttribute('data-state', 'error');
+     domReplace(el, [picker.icon('circle-x'), E('span', {}, [probeErrorText(errMsg)])]);
+     return;
+    }
+    if (!res) {
+     el.setAttribute('data-state', 'pending');
+     domReplace(el, [picker.icon('loader-circle'), E('span', {}, ['Checking…'])]);
+     return;
+    }
+    if (mode === 'url') {
+     var isRedirect = res.statusCode >= 300 && res.statusCode < 400;
+     var ok = !!res.ok;
+     var label = res.statusCode ? ('HTTP ' + res.statusCode + ' · ' + (res.latencyMs || 0) + ' ms') : (res.error || 'Failed');
+     var iconName = ok ? (isRedirect ? 'arrow-right' : 'circle-check') : 'circle-x';
+     var parts = [picker.icon(iconName), E('span', {}, [
+      label,
+      isRedirect && res.finalURL ? E('small', { 'class': 'nk-exit-redirect' }, ['→ ' + res.finalURL]) : ''
+     ].filter(Boolean))];
+     el.setAttribute('data-state', ok ? 'ok' : 'error');
+     domReplace(el, parts);
+     return;
+    }
+    if (res.ok) {
+     var cc = (res.countryCode || '').toUpperCase();
+     var text = [cc, res.exitIP, (res.latencyMs || 0) + ' ms'].filter(Boolean).join(' · ');
+     var children = [picker.icon('circle-check')];
+     if (cc && cc !== 'XX' && cc !== 'T1') children.push(picker.flag(picker.country({ location: { countryCode: cc } }), config.picker.emojiStyle));
+     children.push(E('span', {}, [text]));
+     el.setAttribute('data-state', 'ok');
+     domReplace(el, children);
+    } else {
+     el.setAttribute('data-state', 'error');
+     domReplace(el, [picker.icon('circle-x'), E('span', {}, [res.error || 'Exit check failed'])]);
+    }
+   }
+   function runCheck(mode) {
+    if (isClosed() || running) return;
+    var testURL = mode === 'url' ? (urlInput.value || '').trim() : '';
+    if (mode === 'url' && !testURL) {
+     statusLine.textContent = 'Enter an HTTP or HTTPS URL to test through the selected server.';
+     urlInput.focus();
+     return;
+    }
+    setBusy(true);
+    statusLine.textContent = mode === 'url' ? ('Testing ' + testURL + '…') : 'Checking exit IP and country…';
+    targets.forEach(function(s) { renderOutcome(rowEls[s.id], mode, null, ''); });
+    var refs = targets.map(function(s) { return s.id; });
+    function requestBatch(batchRefs, attempt) {
+     if (isClosed()) return Promise.resolve({ results: {} });
+     return checked(api.check_exit(batchRefs, mode, testURL)).then(function(result) {
+      if (!result || !result.results) throw new Error('No response from the router');
+      return result;
+     }).catch(function(err) {
+      var msg = (err && err.message) || String(err);
+      if (attempt < 5 && /already running/i.test(msg)) {
+       return new Promise(function(resolve) { setTimeout(resolve, 1000 * (attempt + 1)); }).then(function() { return requestBatch(batchRefs, attempt + 1); });
+      }
+      throw err;
+     });
+    }
+    function next(offset) {
+     if (isClosed() || offset >= refs.length) return Promise.resolve();
+     var batchRefs = refs.slice(offset, offset + 4);
+     return requestBatch(batchRefs, 0).then(function(result) {
+      if (isClosed()) return;
+      batchRefs.forEach(function(id) {
+       var entry = result.results && result.results[id];
+       renderOutcome(rowEls[id], mode, entry, entry ? '' : 'No result returned');
+      });
+     }).catch(function(err) {
+      if (isClosed()) return;
+      var msg = (err && err.message) || String(err);
+      batchRefs.forEach(function(id) { renderOutcome(rowEls[id], mode, null, msg); });
+     }).then(function() { return next(offset + 4); });
+    }
+    next(0).then(function() {
+     if (!isClosed()) statusLine.textContent = mode === 'url' ? 'URL test finished.' : 'Exit check finished.';
+    }).finally(function() {
+     if (!isClosed()) setBusy(false);
+    });
+   }
+   var exitBtn = E('button', { type: 'button', 'class': 'cbi-button cbi-button-apply nk-action', click: function() { runCheck('exit'); } }, [picker.icon('globe'), 'Check exit IP']);
+   var urlBtn = E('button', { type: 'button', 'class': 'cbi-button cbi-button-neutral nk-action', click: function() { runCheck('url'); } }, [picker.icon('search'), 'Test URL']);
+   var closeBtn = E('button', { type: 'button', 'class': 'cbi-button cbi-button-neutral', click: function() { closed = true; ui.hideModal(); } }, ['Close']);
+   var modal = ui.showModal(title || 'Check VPN exit & URL', [
+    E('p', {}, ['Checks run on demand through each selected server without interrupting active traffic or adding background polling.']),
+    E('div', { 'class': 'nk-exit-controls' }, [exitBtn, urlInput, urlBtn]),
+    statusLine,
+    listEl,
+    E('div', { 'class': 'right' }, [closeBtn])
+   ], 'nk-exit-modal');
+   if (modal && modal.addEventListener) {
+    modal.addEventListener('remove', function() { closed = true; });
+   }
+   runCheck('exit');
+  }
   var zapretL7Protocols = ['http', 'tls', 'quic', 'wireguard', 'dht', 'discord', 'stun', 'unknown'];
   var zapretL7UDPOnly = { quic: true, wireguard: true, dht: true, discord: true, stun: true };
   function ruleHasActiveTransport(rule, action) {
@@ -1466,8 +1697,9 @@ return view.extend({
        ]:[],
        footer:E('div',{'class':'nk-assigned-footer'},[
         E('small',{'class':'nk-source'},[sourceTitle(server.source)]),
+        server.id?E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-server-exit','aria-label':'Check exit IP or test URL for '+(server.name||server.tag||'server'),title:'Check exit / Test URL',click:function(){openExitCheckModal([server],'Check exit · '+(server.name||server.tag||'Server'));}},[picker.icon('globe')]):'',
         E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-unlink','aria-label':'Remove server from rule',title:'Remove from rule',click:function(){removeServer(i,memberIndex);}},[picker.icon('x')])
-       ]),
+       ].filter(Boolean)),
        onReorder:function(id,target) { if (!busy) reorderServer(i,id,target); } })
       ]);
      }))
@@ -1492,11 +1724,15 @@ return view.extend({
     }
     var addServer = E('button', { type:'button', 'class':'cbi-button cbi-button-neutral nk-action', 'data-choose-rule':String(i),
      click:function() { chooseRule(i); } }, [picker.icon('server'), chosen.length ? 'Add server' : 'Select server']);
+    var checkExitBtn=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-action nk-exit-check',
+     title:'Check exit IP, country, or test a URL through these servers',
+     disabled:!chosen.length?'':null,
+     click:function(){if(!busy&&chosen.length)openExitCheckModal(chosen,'Check exit · '+ruleName(r,i));}},[picker.icon('globe'),'Check exit']);
     var refreshServers=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-action nk-server-refresh',
      'aria-label':'Refresh server checks',title:'Refresh server checks','aria-busy':String(!!(state.probe&&state.probe.pending)),
      disabled:!chosen.length||state.probe&&state.probe.pending?'':null,
      click:function(){if(!busy&&chosen.length&&!(state.probe&&state.probe.pending))checkRule(r);}},[picker.icon('refresh-cw')]);
-    var serverButtons=E('div',{'class':'nk-server-buttons'},[addServer,refreshServers]);
+    var serverButtons=E('div',{'class':'nk-server-buttons'},[addServer,checkExitBtn,refreshServers]);
     var serverToolbar = '';
     if (r.action === 'proxy') {
      if (selection) {
@@ -1647,7 +1883,7 @@ return view.extend({
      settingField('Internal Xray port',input(config.transparent.port||12345,function(v){networkValue('port',Number(v));},'number'), 'Nadkop forwards TCP/UDP traffic of the selected devices here. 12345 by default. Change it if another service occupies the port.'),
      settingField('Internal DNS port',input(config.transparent.dnsPort||1053,function(v){networkValue('dnsPort',Number(v));},'number'), 'Nadkop directs DNS queries of the selected devices here. 1053 by default. Nothing needs to change on clients.'),
      settingField('DNS for regular queries',input(config.transparent.dnsUpstream||'127.0.0.1',function(v){networkValue('dnsUpstream',v);}), 'IP of the DNS server used to resolve real site addresses. 127.0.0.1 is the DNS service of the router itself.'),
-     settingField('Encrypted DNS upstream URL',function(){var el=input(config.transparent.dnsUpstreamURL||'',function(v){networkValue('dnsUpstreamURL',v);});el.setAttribute('placeholder','https+local://1.1.1.1/dns-query');return el;}(), 'Optional encrypted DNS URL for Xray internal lookups: https+local://<IP>[:port][/path] or tls+local://<IP>[:port] (literal IP only, no hostnames). Leave empty to use the DNS IP above.'),
+     settingField('Encrypted DNS upstream URL',dnsUpstreamEditor(), 'Choose an encrypted DoH/DoT preset or enter a custom literal-IP URL (https+local://<IP>[:port][/path] or tls+local://<IP>[:port]). Click Test DNS to verify reachability from the router before saving.'),
      settingField('Local SOCKS port',input(config.socksPort||1080,function(v){config.socksPort=Number(v);changed();},'number'), 'Extra proxy for programs on the router itself: 127.0.0.1:1080 by default. No need to configure it on home network devices.')
     ]),
     E('details',{'class':'nk-settings-section'},[E('summary',{},['Appearance']),

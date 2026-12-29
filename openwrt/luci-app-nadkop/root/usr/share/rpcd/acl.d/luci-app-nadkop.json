@@ -38,6 +38,8 @@
           "service",
           "identity",
           "probe",
+          "check_exit",
+          "test_dns",
           "zaprettune",
           "geodata",
           "updategeo",
