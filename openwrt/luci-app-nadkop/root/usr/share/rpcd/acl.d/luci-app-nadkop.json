@@ -41,7 +41,8 @@
           "zaprettune",
           "geodata",
           "updategeo",
-          "update"
+          "update",
+          "trace"
         ]
       }
     }

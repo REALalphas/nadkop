@@ -319,3 +319,22 @@ Stock DeviceSelects take OpenWrt Linux devices and serialize string names
 for LAN/WAN. Incompatible and inverted sets are marked in the catalogue; geosite attributes
 are checked against their own makeup. For an impossible action the UI explains
 the reason, and the backend keeps the final boundary check.
+
+## Diagnostics, route testing, and traffic counters
+
+The write-ACL `trace` RPC evaluates a domain, URL, or IPv4/IPv6 target (with
+optional `network`, `port`, and sniffed L7 `protocol` hint) deterministically
+against the active saved config or an optional unsaved draft without making
+external network calls. Evaluation follows the exact compiled Xray rule order
+(including `blockEncryptedDNS`, fence-based proxy-before-IP hoisting, and
+`killSwitch` FakeDNS pool blocking), simulates Zapret `nfqws` first-match
+profile selection (warning when no profile or `postrouting` port rule matches),
+and returns operational caveats (such as DoH bypass when `blockEncryptedDNS` is
+off, or IP-only matching under `IPOnDemand`).
+
+Key rules in `table inet nadkop` carry `counter` statements tagged with
+`nadkop:*` comments (`dns_intercept`, `tproxy_tcp`, `tproxy_udp`, `dot_return`,
+`dot_reject`, `forward_guard`, `nfqws_queue`). The read-ACL `status` RPC parses
+`nft -j -t list table inet nadkop` order-independently, sums counters sharing a
+tag, omits `counters` cleanly when `nft` or the table is unavailable, and
+displays them in the LuCI Diagnostics tab alongside the **Test route** panel.
