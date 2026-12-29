@@ -394,3 +394,96 @@ func TestDiagnosticAndRuntimeDNSUpstreamNotes(t *testing.T) {
 		}
 	})
 }
+
+func TestDiagnosticRoutesReportsShadowing(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		rules     string
+		wantState string
+		wantSev   string
+		wantCount int
+	}{
+		{
+			name:      "broader-above-narrower-different-action",
+			rules:     `[{"domains":["example.com"],"action":"direct"},{"domains":["sub.example.com"],"action":"block"}]`,
+			wantState: "warning",
+			wantSev:   "warning",
+			wantCount: 1,
+		},
+		{
+			name:      "broader-above-narrower-same-action-info",
+			rules:     `[{"domains":["example.com"],"action":"direct"},{"domains":["sub.example.com"],"action":"direct"}]`,
+			wantState: "ok",
+			wantSev:   "info",
+			wantCount: 1,
+		},
+		{
+			name:      "narrower-above-broader-exception",
+			rules:     `[{"domains":["sub.example.com"],"action":"block"},{"domains":["example.com"],"action":"direct"}]`,
+			wantState: "ok",
+			wantCount: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := fixture(t)
+			if err := os.MkdirAll(b.runtime, 0700); err != nil {
+				t.Fatal(err)
+			}
+			cfg := `{"sources":[],"rules":` + tc.rules + `}`
+			if err := os.WriteFile(b.config, []byte(cfg), 0600); err != nil {
+				t.Fatal(err)
+			}
+			report := b.diagnose(context.Background(), func(_ context.Context, name string, _ ...string) ([]byte, error) {
+				if filepath.Base(name) == "ubus" {
+					return []byte(`{}`), nil
+				}
+				return nil, nil
+			})
+			if !report.OK || len(report.Steps) != 7 {
+				t.Fatalf("expected non-fatal 7-step report: %+v", report)
+			}
+			if report.Steps[2].ID != "routes" || report.Steps[2].State != tc.wantState {
+				t.Fatalf("unexpected routes step: %+v", report.Steps[2])
+			}
+			if len(report.Shadowing) != tc.wantCount {
+				t.Fatalf("expected %d shadowing findings, got %+v", tc.wantCount, report.Shadowing)
+			}
+			if tc.wantCount > 0 && report.Shadowing[0].Severity != tc.wantSev {
+				t.Fatalf("expected severity %q, got %+v", tc.wantSev, report.Shadowing[0])
+			}
+		})
+	}
+}
+
+func TestValidateRPCReportsNonFailingShadowing(t *testing.T) {
+	b := fixture(t)
+	raw, err := b.call(context.Background(), "validate", request{
+		Config: json.RawMessage(`{"rules":[{"domains":["example.com"],"action":"direct"},{"domains":["sub.example.com"],"action":"block"}]}`),
+	})
+	if err != nil {
+		t.Fatalf("validate must not fail on shadowing: %v", err)
+	}
+	reply := raw.(map[string]any)
+	if reply["ok"] != true {
+		t.Fatalf("expected ok=true, got %+v", reply)
+	}
+	data, err := json.Marshal(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		OK        bool `json:"ok"`
+		Shadowing []struct {
+			Severity   string `json:"severity"`
+			RuleIndex  int    `json:"ruleIndex"`
+			ShadowedBy int    `json:"shadowedBy"`
+			OverlapPct int    `json:"overlapPct"`
+		} `json:"shadowing"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.OK || len(decoded.Shadowing) != 1 || decoded.Shadowing[0].Severity != "warning" || decoded.Shadowing[0].RuleIndex != 1 || decoded.Shadowing[0].ShadowedBy != 0 {
+		t.Fatalf("unexpected validate response: %s", string(data))
+	}
+}

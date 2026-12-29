@@ -162,6 +162,10 @@ html:has(.nk-app){scrollbar-gutter:stable}
 .nk-app .nk-runtime-checks [data-state=error] .nk-runtime-line>span{color:var(--error-color-high,var(--error-color,#e05252))}
 .nk-app .nk-runtime-checks [data-state=warning] .nk-runtime-line>span{color:var(--warn-color-high,var(--warn-color,#b7791f))}
 .nk-app .nk-diagnostic-steps [data-state=warning]>summary{color:var(--warn-color-high,var(--warn-color,#b7791f))}
+.nk-app .nk-shadowing{margin:.5em 0 1em;padding:.5em .75em;border-inline-start:3px solid var(--warn-color-high,var(--warn-color,#b7791f));overflow-wrap:anywhere}
+.nk-app .nk-shadowing[data-severity=info]{border-inline-start-color:currentColor}
+.nk-app .nk-shadowing>ul{margin:.25em 0 0;padding-inline-start:1.25em}
+.nk-app .nk-shadowing li[data-severity=warning]{color:var(--warn-color-high,var(--warn-color,#b7791f))}
 .nk-app .nk-probe-result{max-width:12em;min-width:0;overflow:hidden;text-overflow:ellipsis}
 
 /* Share the exact status/footer tracks with the name/protocol tracks. */
