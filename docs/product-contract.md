@@ -47,15 +47,27 @@ in both Xray (`domain:`) and Zapret hostlists; ASCII/punycode supported.
 IP/CIDR is normalized for IPv4/IPv6. Nested and repeated domains are allowed: a
 broad early rule may intentionally shadow a later one. In LuCI, arrows reorder
 rules.
-During `validate` RPC and configuration diagnostics (`check`), Nadkop performs a
-non-blocking rule shadowing analysis (capped at 32 findings, without secrets or URLs):
+During `validate` RPC (including read-only draft checks with `mode: "shadowing"`)
+and configuration diagnostics (`check`), Nadkop performs a non-blocking rule
+shadowing analysis (capped at 32 findings, without secrets, server IDs, or URLs)
+in the effective compiled rule order (accounting for fence-based proxy-before-IP
+hoisting and pure-L4 barriers):
 a narrower rule above a broader rule (such as `geosite:youtube@ads` block above
 `geosite:youtube` proxy) is treated as an intentional exception and emits nothing;
 a broader earlier rule covering at least 80% of a later rule's targets (domain suffix,
 exact `full:`, geosite set expansion when geodata is loaded, or IPv4/IPv6 prefix)
-with covering L4 transport emits a `warning` when their action or server selection
-differs, or an `info` duplicate notice when they match. Shadowing notices never
-fail validation or block save/apply.
+with covering L4 transport emits a `scope: "rule"` `warning` when their action or
+server selection differs, or an `info` duplicate notice when they match.
+In addition, individual `set`, `list`, explicit `domain`, and explicit `ip` items
+inside a later rule are checked separately with the same 80% threshold (100% for
+single domains, IPs, and exact list name matches), emitting `scope: "item"` warnings
+when the action or proxy selection differs (suppressing duplicates of rule-level
+pairs, identical-outcome items, and disjoint L4 transport scopes). Each finding
+reports `ruleIndex`/`ruleName`, `shadowedBy`/`shadowedByName`, optional `item` and
+`itemKind`, `overlapPct`/`overlapCount`/`totalCount`, and `safeToMove` (false for
+redundant `info` findings, moves crossing pure-L4 barriers, or moves that would
+newly shadow an intermediate rule). Shadowing notices never fail validation or
+block save/apply.
 
 `direct` uses a direct connection, `block` blocks, `proxy` uses
 the selected server or group. `zapret` uses a separate freedom outbound with
@@ -105,6 +117,9 @@ endpoint that returns HTTP 2xx only from supported regions (non-2xx responses su
 Sets expand from the loaded geodatabase pair. An unsupported set, a missing
 database, or regexp/keyword for Zapret blocks applying. Pair updates check
 the sets in use before atomic publication; the previous generation is kept.
+Each `geosite:*`, `geosite:*@attr`, and `mixed:*` catalogue item exposes
+data-driven entry composition counts (`total`, `fullCount`, `domainCount`,
+`regexpCount`, `keywordCount`) derived directly from `geosite.dat`.
 
 Reusable remote plain-text lists (`lists`, referenced via `rule.lists` alongside
 `domains`, `ips`, and `sets`) support up to 16 lists, 2 MiB per file, and 50,000
@@ -231,9 +246,12 @@ non-ISP/encrypted resolver when ISP DNS visibility is a concern for unmatched
 domains. Diagnostics emit a non-fatal warning on the `routes` check step and in
 runtime diagnostics (`runtime-ipondemand`) when an active IP rule still precedes
 a `proxy` domain rule (for example across a pure-L4 barrier or in older applied
-`runtime.json` artifacts), a fail-closed reachability note when `dnsUpstreamURL`
-is set, and a non-intrusive hint when IP rules are active with
-`dnsUpstream: "127.0.0.1"` and no `dnsUpstreamURL`.
+`runtime.json` artifacts), a fail-closed reachability note (`ok`) when `dnsUpstreamURL` is set, a
+`warning` on `routes` and `runtime-dns-upstream` when `IPOnDemand` or
+domain-based routing is active with plaintext local DNS (`127.0.0.1` /
+`::1` / empty) and no `dnsUpstreamURL`, and a `warning` on `routes` and
+`runtime-doh-bypass` when proxy or block domain rules are active while
+`transparent.blockEncryptedDNS` is disabled.
 
 ## Applying and OpenWrt interaction
 

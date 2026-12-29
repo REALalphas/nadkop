@@ -154,3 +154,103 @@ func TestRuntimeDiagnosticsChecksForwardGuard(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimeDiagnosticsDNSHonestyAndDoHBypass(t *testing.T) {
+	cases := []struct {
+		name          string
+		runtimeJSON   string
+		wantDNSState  string // empty means check should be absent
+		wantDoHState  string // empty means check should be absent
+		wantDNSSubstr string
+		wantDoHSubstr string
+	}{
+		{
+			// Legacy v0.5.0-r1 runtime.json has hasIPRules without hasDomainRules / hasProxyOrBlockDomainRules.
+			name:          "legacy-v0.5.0-r1-ipondemand-plain-local-dns-warns",
+			runtimeJSON:   `{"transparent":{"enabled":true,"interfaces":["br-lan"],"port":12345,"dnsPort":1053,"dnsUpstream":"127.0.0.1"},"socksPort":1080,"hasIPRules":true}`,
+			wantDNSState:  "warning",
+			wantDNSSubstr: "dnsUpstreamURL",
+		},
+		{
+			name:          "domain-routing-plain-local-dns-warns",
+			runtimeJSON:   `{"transparent":{"enabled":true,"interfaces":["br-lan"],"port":12345,"dnsPort":1053,"dnsUpstream":"127.0.0.1"},"socksPort":1080,"hasDomainRules":true}`,
+			wantDNSState:  "warning",
+			wantDNSSubstr: "resolv.conf.auto",
+		},
+		{
+			name:          "encrypted-dns-upstream-is-ok",
+			runtimeJSON:   `{"transparent":{"enabled":true,"interfaces":["br-lan"],"port":12345,"dnsPort":1053,"dnsUpstream":"127.0.0.1","dnsUpstreamURL":"https+local://1.1.1.1/dns-query"},"socksPort":1080,"hasIPRules":true,"hasDomainRules":true}`,
+			wantDNSState:  "ok",
+			wantDNSSubstr: "fails closed",
+		},
+		{
+			name:          "proxy-domain-rules-without-blockEncryptedDNS-warns",
+			runtimeJSON:   `{"transparent":{"enabled":true,"interfaces":["br-lan"],"port":12345,"dnsPort":1053,"dnsUpstream":"127.0.0.1","dnsUpstreamURL":"https+local://1.1.1.1/dns-query","blockEncryptedDNS":false},"socksPort":1080,"hasDomainRules":true,"hasProxyOrBlockDomainRules":true}`,
+			wantDNSState:  "ok",
+			wantDoHState:  "warning",
+			wantDoHSubstr: "blockEncryptedDNS",
+		},
+		{
+			name:         "proxy-domain-rules-with-blockEncryptedDNS-no-doh-warning",
+			runtimeJSON:  `{"transparent":{"enabled":true,"interfaces":["br-lan"],"port":12345,"dnsPort":1053,"dnsUpstream":"127.0.0.1","dnsUpstreamURL":"https+local://1.1.1.1/dns-query","blockEncryptedDNS":true},"socksPort":1080,"hasDomainRules":true,"hasProxyOrBlockDomainRules":true}`,
+			wantDNSState: "ok",
+		},
+		{
+			name:        "transparent-disabled-no-warnings",
+			runtimeJSON: `{"transparent":{"enabled":false},"socksPort":1080,"hasIPRules":true,"hasDomainRules":true,"hasProxyOrBlockDomainRules":true}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := fixture(t)
+			current := filepath.Join(b.runtime, "current")
+			if err := os.MkdirAll(current, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(current, "runtime.json"), []byte(tc.runtimeJSON), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(current, "xray.json"), []byte(`{}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			run := func(_ context.Context, name string, args ...string) ([]byte, error) {
+				text := strings.Join(args, " ")
+				switch {
+				case filepath.Base(name) == "ubus":
+					return []byte(`{"nadkop":{"instances":{"xray":{"running":true,"pid":1}}}}`), nil
+				case strings.Contains(text, "PodkopTable"):
+					return nil, errors.New("missing")
+				case strings.Contains(text, "list chain inet fw4 input"):
+					return []byte(`iifname { "br-lan" } meta mark & 0x10000 == 0x10000 accept comment "nadkop-tproxy"`), nil
+				case strings.Contains(text, "rule show"):
+					return []byte(`[{"priority":10000,"table":100,"src":"all","fwmark":"0x10000","fwmask":"0x10000"}]`), nil
+				case strings.Contains(text, "route show"):
+					return []byte(`[{"table":100,"type":"local","dst":"default","dev":"lo"}]`), nil
+				}
+				return nil, nil
+			}
+			status := b.statusWith(context.Background(), run, filepath.Join(b.runtime, "missing-queue")).(map[string]any)
+			checks := status["runtimeChecks"].([]diagnosticStep)
+			byID := map[string]diagnosticStep{}
+			for _, ch := range checks {
+				byID[ch.ID] = ch
+			}
+			dnsCheck, hasDNS := byID["runtime-dns-upstream"]
+			if tc.wantDNSState == "" {
+				if hasDNS {
+					t.Fatalf("unexpected runtime-dns-upstream: %+v", dnsCheck)
+				}
+			} else if !hasDNS || dnsCheck.State != tc.wantDNSState || (tc.wantDNSSubstr != "" && !strings.Contains(dnsCheck.Detail, tc.wantDNSSubstr)) {
+				t.Fatalf("runtime-dns-upstream got=%+v (present=%v), want state=%q substr=%q", dnsCheck, hasDNS, tc.wantDNSState, tc.wantDNSSubstr)
+			}
+			dohCheck, hasDoH := byID["runtime-doh-bypass"]
+			if tc.wantDoHState == "" {
+				if hasDoH {
+					t.Fatalf("unexpected runtime-doh-bypass: %+v", dohCheck)
+				}
+			} else if !hasDoH || dohCheck.State != tc.wantDoHState || (tc.wantDoHSubstr != "" && !strings.Contains(dohCheck.Detail, tc.wantDoHSubstr)) {
+				t.Fatalf("runtime-doh-bypass got=%+v (present=%v), want state=%q substr=%q", dohCheck, hasDoH, tc.wantDoHState, tc.wantDoHSubstr)
+			}
+		})
+	}
+}

@@ -164,8 +164,15 @@ html:has(.nk-app){scrollbar-gutter:stable}
 .nk-app .nk-diagnostic-steps [data-state=warning]>summary{color:var(--warn-color-high,var(--warn-color,#b7791f))}
 .nk-app .nk-shadowing{margin:.5em 0 1em;padding:.5em .75em;border-inline-start:3px solid var(--warn-color-high,var(--warn-color,#b7791f));overflow-wrap:anywhere}
 .nk-app .nk-shadowing[data-severity=info]{border-inline-start-color:currentColor}
-.nk-app .nk-shadowing>ul{margin:.25em 0 0;padding-inline-start:1.25em}
+.nk-app .nk-shadowing>ul{margin:.25em 0 0;padding-inline-start:1.25em;display:grid;gap:.35em}
 .nk-app .nk-shadowing li[data-severity=warning]{color:var(--warn-color-high,var(--warn-color,#b7791f))}
+.nk-app .nk-shadowing-item{display:flex;align-items:center;justify-content:space-between;gap:.65em;flex-wrap:wrap}
+.nk-app .nk-shadowing-text{flex:1;min-width:12em}
+.nk-app .nk-shadowing-fix{flex:none;margin:0;white-space:nowrap}
+.nk-geo-result-main{display:flex;flex-direction:column;gap:.2em;min-width:0}
+.nk-geo-result-meta{display:flex;flex-wrap:wrap;gap:.25em}
+.nk-geo-result.is-overlap{border-inline-start:3px solid var(--warn-color-high,var(--warn-color,#b7791f))}
+.nk-geo-trait-note{flex-basis:100%;font-size:.86em;color:var(--warn-color-high,var(--warn-color,#b7791f))}
 .nk-app .nk-probe-result{max-width:12em;min-width:0;overflow:hidden;text-overflow:ellipsis}
 
 /* Share the exact status/footer tracks with the name/protocol tracks. */

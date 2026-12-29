@@ -300,7 +300,7 @@ func TestDiagnosticAndRuntimeDNSUpstreamNotes(t *testing.T) {
 			{
 				name:      "default-dns-with-ip-rules-hint",
 				cfg:       `{"sources":[],"transparent":{"enabled":true,"interfaces":["br-lan"],"dnsUpstream":"127.0.0.1"},"rules":[{"ips":["203.0.113.0/24"],"action":"direct"}]}`,
-				wantState: "ok",
+				wantState: "warning",
 				wantSub:   "dnsUpstreamURL",
 			},
 		} {
@@ -331,16 +331,19 @@ func TestDiagnosticAndRuntimeDNSUpstreamNotes(t *testing.T) {
 		for _, tc := range []struct {
 			name        string
 			runtimeJSON string
+			wantState   string
 			wantSub     string
 		}{
 			{
 				name:        "doh-fail-closed",
 				runtimeJSON: `{"transparent":{"enabled":true,"interfaces":["br-lan"],"port":12345,"dnsPort":1053,"dnsUpstream":"127.0.0.1","dnsUpstreamURL":"tls+local://9.9.9.9:853"},"socksPort":1080}`,
+				wantState:   "ok",
 				wantSub:     "fails closed",
 			},
 			{
 				name:        "default-dns-hint",
 				runtimeJSON: `{"transparent":{"enabled":true,"interfaces":["br-lan"],"port":12345,"dnsPort":1053,"dnsUpstream":"127.0.0.1"},"socksPort":1080,"hasIPRules":true}`,
+				wantState:   "warning",
 				wantSub:     "dnsUpstreamURL",
 			},
 		} {
@@ -387,8 +390,8 @@ func TestDiagnosticAndRuntimeDNSUpstreamNotes(t *testing.T) {
 						found = &checks[i]
 					}
 				}
-				if found == nil || found.State != "ok" || !strings.Contains(found.Detail, tc.wantSub) {
-					t.Fatalf("expected runtime-dns-upstream containing %q, got %+v", tc.wantSub, checks)
+				if found == nil || found.State != tc.wantState || !strings.Contains(found.Detail, tc.wantSub) {
+					t.Fatalf("expected runtime-dns-upstream state=%s containing %q, got %+v", tc.wantState, tc.wantSub, checks)
 				}
 			})
 		}
@@ -485,5 +488,39 @@ func TestValidateRPCReportsNonFailingShadowing(t *testing.T) {
 	}
 	if !decoded.OK || len(decoded.Shadowing) != 1 || decoded.Shadowing[0].Severity != "warning" || decoded.Shadowing[0].RuleIndex != 1 || decoded.Shadowing[0].ShadowedBy != 0 {
 		t.Fatalf("unexpected validate response: %s", string(data))
+	}
+}
+
+func TestValidateRPCShadowingMode(t *testing.T) {
+	b := fixture(t)
+	raw, err := b.call(context.Background(), "validate", request{
+		Mode:   "shadowing",
+		Config: json.RawMessage(`{"rules":[{"name":"Empty","domains":[],"action":"direct"},{"name":"Broad","domains":["example.com"],"action":"direct"},{"name":"Narrow","domains":["sub.example.com","other.test"],"action":"block"}]}`),
+	})
+	if err != nil {
+		t.Fatalf("shadowing mode must succeed on draft config: %v", err)
+	}
+	reply := raw.(map[string]any)
+	if reply["ok"] != true {
+		t.Fatalf("expected ok=true, got %+v", reply)
+	}
+	data, _ := json.Marshal(reply)
+	var decoded struct {
+		Shadowing []struct {
+			Scope      string `json:"scope"`
+			Item       string `json:"item"`
+			SafeToMove bool   `json:"safeToMove"`
+			RuleIndex  int    `json:"ruleIndex"`
+			ShadowedBy int    `json:"shadowedBy"`
+		} `json:"shadowing"`
+	}
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if len(decoded.Shadowing) != 1 || decoded.Shadowing[0].Scope != "item" || decoded.Shadowing[0].Item != "sub.example.com" || !decoded.Shadowing[0].SafeToMove {
+		t.Fatalf("unexpected shadowing mode response: %s", string(data))
+	}
+	if _, err := b.call(context.Background(), "validate", request{Mode: "bogus", Config: json.RawMessage(`{"rules":[]}`)}); err == nil {
+		t.Fatal("expected unknown validate mode to fail")
 	}
 }
