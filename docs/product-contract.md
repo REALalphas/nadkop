@@ -36,7 +36,9 @@ transport fields are:
   `start <= end` (e.g. `443`, `19294-19344`, `50000-65535`).
 - `zapretL7`: allowlist `http`, `tls`, `quic`, `wireguard`, `dht`, `discord`,
   `stun`, `unknown` (active only when `action == "zapret"`, preserved inactive
-  when switching action).
+  when switching action). Domain-bearing protocols (`http`, `tls`, `quic`) carry
+  Host/SNI metadata; domainless raw-IP protocols (`discord`, `stun`, `wireguard`,
+  `dht`, `unknown`) never carry SNI that Xray can sniff for domain matching.
 
 A rule may omit `domains`, `ips`, and `sets` if and only if transport is active.
 When splitting a rule with both `domains` and `ips` into separate Xray rules,
@@ -47,36 +49,73 @@ in both Xray (`domain:`) and Zapret hostlists; ASCII/punycode supported.
 IP/CIDR is normalized for IPv4/IPv6. Nested and repeated domains are allowed: a
 broad early rule may intentionally shadow a later one. In LuCI, arrows reorder
 rules.
-During `validate` RPC and configuration diagnostics (`check`), Nadkop performs a
-non-blocking rule shadowing analysis (capped at 32 findings, without secrets or URLs):
+During `validate` RPC (including read-only draft checks with `mode: "shadowing"`)
+and configuration diagnostics (`check`), Nadkop performs a non-blocking rule
+shadowing analysis (capped at 32 findings, without secrets, server IDs, or URLs)
+in the effective compiled rule order (accounting for fence-based proxy-before-IP
+hoisting and pure-L4 barriers):
 a narrower rule above a broader rule (such as `geosite:youtube@ads` block above
 `geosite:youtube` proxy) is treated as an intentional exception and emits nothing;
 a broader earlier rule covering at least 80% of a later rule's targets (domain suffix,
 exact `full:`, geosite set expansion when geodata is loaded, or IPv4/IPv6 prefix)
-with covering L4 transport emits a `warning` when their action or server selection
-differs, or an `info` duplicate notice when they match. Shadowing notices never
-fail validation or block save/apply.
+with covering L4 transport emits a `scope: "rule"` `warning` when their action or
+server selection differs, or an `info` duplicate notice when they match.
+In addition, individual `set`, `list`, explicit `domain`, and explicit `ip` items
+inside a later rule are checked separately with the same 80% threshold (100% for
+single domains, IPs, and exact list name matches), emitting `scope: "item"` warnings
+when the action or proxy selection differs (suppressing duplicates of rule-level
+pairs, identical-outcome items, and disjoint L4 transport scopes). Each finding
+reports `ruleIndex`/`ruleName`, `shadowedBy`/`shadowedByName`, optional `item` and
+`itemKind`, `overlapPct`/`overlapCount`/`totalCount`, and `safeToMove` (false for
+redundant `info` findings, moves crossing pure-L4 barriers, or moves that would
+newly shadow an intermediate rule). Shadowing notices never fail validation or
+block save/apply.
 
 `direct` uses a direct connection, `block` blocks, `proxy` uses
 the selected server or group. `zapret` uses a separate freedom outbound with
 mark `0x10000000` (including pure-L4/L7 Zapret rules, which compile into Xray
-with `outboundTag: "__nadkop:zapret"`). Plain direct and proxy sockets with
+with `outboundTag: "__nadkop:zapret"`). When a `zapret` rule enables an active
+domainless `zapretL7` protocol (`discord`, `stun`, `wireguard`, `dht`, or
+`unknown` on TCP and/or UDP matching `network`) with no IP destination scope
+(no explicit IP/CIDR and no IP-expanding set or list):
+- Under `default: "direct"`, compilation emits a deduplicated trailing fallback
+  rule (`network: "udp"`, `"tcp"`, or `"tcp,udp"`, plus merged `port` if
+  restricted) placed after all explicit user rules, public DoH IP blocks, and
+  unmapped FakeDNS blocks, right before `default: "direct"`. This fallback
+  never hijacks earlier or later explicit VPN/block/direct rules and never acts
+  as an `IPOnDemand` hoisting barrier. If the rule also has
+  `domains`/`sets`/`lists`, those keep compiling normally at the rule's own
+  position without forcing `network: "udp"`. If a pure-L4 rule also enables
+  domain-bearing TCP L7 (`http` or `tls` with TCP allowed), only that TCP
+  portion stays inline while domainless traffic is deferred to the trailing
+  fallback.
+- Under `default: "block"`, validation and compilation reject the rule rather
+  than silently bypassing `default: "block"` (on either UDP or TCP); the user
+  must add explicit destination IP/CIDR (or IP sets/lists) or switch `default`
+  to `"direct"`.
+Plain direct and proxy sockets with
 Zapret present get `0x20000000` and never enter its queue. Mark `0x40000000`
 excludes repeated nfqws packet processing. Custom sockopt bits are preserved;
 overlap with reserved bits is rejected, including nested settings.
 
 In `nfqws`, the first matching profile wins, so profiles are emitted in this
-exact order separated by `--new`: (1) L7 profiles (rules with `zapretL7`, no
-`--hostlist`/`--ipset`), (2) `--hostlist` profile (`zapret-hosts.txt` +
-`zapretArgs`), (3) `--ipset` profile (`zapret-ips.txt` + `zapretArgs`), and
-(4) L4-only profiles (transport-only Zapret rules without `zapretL7`, no
-`--hostlist`/`--ipset`). Optional `zapretUdpArgs` overrides the clean default
-UDP desync (`--dpi-desync=fake --dpi-desync-repeats=6`) for L4/L7 UDP profiles;
-TCP-only flags such as `multidisorder`, `multisplit`, `badseq`, and `md5sig`
-never leak into UDP profiles and are rejected in `zapretUdpArgs`.
+exact order separated by `--new`: (1) domainless and pure-L4 L7 profiles (no
+`--hostlist`/`--ipset`), (2) hostlist-scoped domain-bearing L7 profiles (`http`,
+`tls`, `quic` from domain/set/list-scoped rules without IPs, emitted with
+`--hostlist=/var/run/nadkop/current/zapret-hosts.txt` so trailing fallbacks
+cannot desync unrelated `direct` traffic), (3) `--hostlist` profile
+(`zapret-hosts.txt` + `zapretArgs`), (4) `--ipset` profile (`zapret-ips.txt` +
+`zapretArgs`), and (5) L4-only profiles (transport-only Zapret rules without
+`zapretL7`, no `--hostlist`/`--ipset`). Optional `zapretUdpArgs` overrides the
+clean default UDP desync (`--dpi-desync=fake --dpi-desync-repeats=6`) for L4/L7
+UDP profiles; TCP-only flags such as `multidisorder`, `multisplit`, `badseq`,
+and `md5sig` never leak into UDP profiles and are rejected in `zapretUdpArgs`.
 
-In `inet nadkop` `postrouting`, rules always match `oifname <wan>` and use the
-union of TCP/UDP ports from `zapretArgs` and all active L4/L7 Zapret profiles.
+In `inet nadkop` `postrouting`, rules always match `oifname <wan>`, use the
+union of TCP/UDP ports from `zapretArgs` and all active L4/L7 Zapret profiles,
+and limit queueing to `ct original packets 1-10` so only initial handshake and
+L7-discovery packets enter userspace `nfqws` while established high-volume flows
+stay in kernel space.
 When `transparent: true`, `postrouting` matches
 `meta mark & 0x70000000 == 0x10000000` so router (`0x0`), bypass (`0x20000000`),
 Podkop (`0x100000`), nfqws fake packets (`0x40000000`), and tuner probes
@@ -102,9 +141,26 @@ nodes geographically closest to restricted regions. For region-sensitive rules, 
 endpoint that returns HTTP 2xx only from supported regions (non-2xx responses such as
 302/400/403/451 mark a server unavailable).
 
+To verify exit regions or test a specific URL on demand without adding background
+polling overhead, write-ACL RPC `check_exit` accepts 1–4 server `refs`, `mode`
+(`"exit"` default or `"url"`), and an optional `url`. It reuses the isolated
+temporary Xray probe lifecycle (without disturbing active traffic). In `"exit"` mode
+it fetches `https://1.1.1.1/cdn-cgi/trace` and parses `ip=` and `loc=`, returning
+per-ref `{ ok, exitIP, countryCode, latencyMs, error }`. In `"url"` mode it validates
+an HTTP/HTTPS URL (rejecting credentials, fragments, local/LAN hostnames, and
+private/loopback/link-local/CGNAT/FakeDNS IP literals), sends a short-timeout `GET`
+with a capped body read and no automatic redirects, treats HTTP `2xx`/`3xx` as
+reachable (`ok: true`) and `4xx`/`5xx` as errors (`ok: false`, `error: "HTTP <code>"`),
+and returns per-ref `{ ok, statusCode, finalURL, latencyMs, error }` (with
+`finalURL` sanitized of control characters and capped at 512 bytes, reporting
+redirect `Location` targets). Background monitoring remains untouched (`generate_204`).
+
 Sets expand from the loaded geodatabase pair. An unsupported set, a missing
 database, or regexp/keyword for Zapret blocks applying. Pair updates check
 the sets in use before atomic publication; the previous generation is kept.
+Each `geosite:*`, `geosite:*@attr`, and `mixed:*` catalogue item exposes
+data-driven entry composition counts (`total`, `fullCount`, `domainCount`,
+`regexpCount`, `keywordCount`) derived directly from `geosite.dat`.
 
 Reusable remote plain-text lists (`lists`, referenced via `rule.lists` alongside
 `domains`, `ips`, and `sets`) support up to 16 lists, 2 MiB per file, and 50,000
@@ -176,7 +232,15 @@ multicast, zone, IPv4-mapped IPv6, and FakeDNS pool addresses are rejected.
 `dnsUpstream` stays a literal IP for `.lan`/`.local`/`.home.arpa`
 (`skipFallback: true`, `finalQuery: true`), the DNS `dokodemo-door` inbound, and
 `nonIPQuery: "skip"`. If the configured DoH/DoT IP is blocked by the ISP, Xray
-DNS fails closed rather than silently leaking to ISP DNS.
+DNS fails closed rather than silently leaking to ISP DNS. In LuCI, the
+`dnsUpstreamURL` control provides literal-IP DoH/DoT presets (plus `Custom URL...`
+for arbitrary saved values) and a live `Test DNS` button backed by write-ACL RPC
+`test_dns`. `test_dns` accepts optional `url`, `upstream`, and `ipv6` (falling
+back to saved `transparent.dnsUpstream` / `127.0.0.1` and `transparent.ipv6` when
+omitted), validates non-empty URLs with `core.ValidateDNSUpstreamURL` and plain
+upstreams with `core.ValidateLiteralDNSAddr`, sends a standard DNS wire-format
+query (DoH `POST application/dns-message`, DoT RFC 7858, or UDP port 53) with a
+short timeout, and returns `{ ok, latencyMs, answersCount, error }`.
 
 The router's own addresses, private networks, link-local, and multicast pass without Xray;
 extra exclusions go in `bypass` (named sets `bypass_v4` and `bypass_v6` inside
@@ -231,9 +295,12 @@ non-ISP/encrypted resolver when ISP DNS visibility is a concern for unmatched
 domains. Diagnostics emit a non-fatal warning on the `routes` check step and in
 runtime diagnostics (`runtime-ipondemand`) when an active IP rule still precedes
 a `proxy` domain rule (for example across a pure-L4 barrier or in older applied
-`runtime.json` artifacts), a fail-closed reachability note when `dnsUpstreamURL`
-is set, and a non-intrusive hint when IP rules are active with
-`dnsUpstream: "127.0.0.1"` and no `dnsUpstreamURL`.
+`runtime.json` artifacts), a fail-closed reachability note (`ok`) when `dnsUpstreamURL` is set, a
+`warning` on `routes` and `runtime-dns-upstream` when `IPOnDemand` or
+domain-based routing is active with plaintext local DNS (`127.0.0.1` /
+`::1` / empty) and no `dnsUpstreamURL`, and a `warning` on `routes` and
+`runtime-doh-bypass` when proxy or block domain rules are active while
+`transparent.blockEncryptedDNS` is disabled.
 
 ## Applying and OpenWrt interaction
 

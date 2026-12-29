@@ -9,9 +9,9 @@
 'require nadkop.picker as picker';
 
 var api = {};
-[['get', []], ['validate',['config']], ['status', []], ['identity', []], ['save', ['config', 'nodes', 'revision']],
- ['geodata', ['set', 'query', 'offset', 'limit']], ['updategeo', ['geodata', 'action']], ['update', ['action']], ['probe', ['refs', 'mode', 'url']], ['trace', ['target', 'network', 'port', 'protocol', 'config']], ['zaprettune', ['action','wan','targets','protocols','revision','job','strategy']], ['import', ['content']], ['addsource', ['content', 'revision', 'options']], ['nodes', []], ['check', []], ['service', ['action']]].forEach(function(m) {
- api[m[0]] = rpc.declare({ object: 'nadkop', method: m[0], params: m[1], expect: { '': {} }, nobatch: m[0] === 'probe' || m[0] === 'zaprettune' || m[0] === 'update' || m[0] === 'trace', reject: true });
+[['get', []], ['validate',['config', 'mode']], ['status', []], ['identity', []], ['save', ['config', 'nodes', 'revision']],
+ ['geodata', ['set', 'query', 'offset', 'limit']], ['updategeo', ['geodata', 'action']], ['update', ['action']], ['probe', ['refs', 'mode', 'url']], ['check_exit', ['refs', 'mode', 'url']], ['test_dns', ['url', 'upstream', 'ipv6']], ['trace', ['target', 'network', 'port', 'protocol', 'config']], ['zaprettune', ['action','wan','targets','protocols','revision','job','strategy']], ['import', ['content']], ['addsource', ['content', 'revision', 'options']], ['nodes', []], ['check', []], ['service', ['action']]].forEach(function(m) {
+ api[m[0]] = rpc.declare({ object: 'nadkop', method: m[0], params: m[1], expect: { '': {} }, nobatch: m[0] === 'probe' || m[0] === 'check_exit' || m[0] === 'test_dns' || m[0] === 'trace' || m[0] === 'zaprettune' || m[0] === 'update', reject: true });
 });
 
 function checked(promise) {
@@ -123,6 +123,7 @@ return view.extend({
   var poolFilters = E('div', { 'class': 'nk-picker-filters' });
   var dirty = E('small', { role: 'status', 'aria-live': 'polite' }, ['Saved']), busy = false;
   var validationAttempted=false, editRevision=0;
+  var shadowTimer=null, shadowToken=0, lastShadowing=[];
   var draftDirty = false;
   var draftObserver = new MutationObserver(function() {
    if (!root.isConnected) draftState(false);
@@ -149,6 +150,7 @@ return view.extend({
     button('Discard', function() {
      ui.hideModal();
      if (busy || !draftDirty) return;
+     clearTimeout(shadowTimer); shadowToken++;
      config.rules.forEach(function(rule) {
       var state = ruleView(rule); clearTimeout(state.probeTimer); state.probe = null;
      });
@@ -160,7 +162,29 @@ return view.extend({
    ])]);
   });
   resetButton.disabled = true;
-  function changed() { editRevision++;draftState(true);dirty.textContent = 'Unsaved';shadowingBox.hidden=true;domReplace(shadowingBox,[]);paintActionCompatibility();if(validationAttempted)paintRuleErrors(); }
+  function draftShadowConfig() {
+   return { rules: JSON.parse(JSON.stringify(config.rules || [])), lists: JSON.parse(JSON.stringify(config.lists || [])) };
+  }
+  function scheduleShadowCheck(immediate) {
+   clearTimeout(shadowTimer);
+   var token = ++shadowToken;
+   shadowTimer = setTimeout(function() {
+    if (token !== shadowToken || !root.isConnected) return;
+    if (!Array.isArray(config.rules) || config.rules.length < 2) {
+     lastShadowing = [];
+     renderShadowing([]);
+     return;
+    }
+    var draft = draftShadowConfig();
+    api.validate(draft, 'shadowing').then(function(result) {
+     if (token !== shadowToken || !root.isConnected) return;
+     if (!result || result.error) return;
+     lastShadowing = Array.isArray(result.shadowing) ? result.shadowing : [];
+     renderShadowing(lastShadowing);
+    }).catch(function() {});
+   }, immediate ? 0 : 350);
+  }
+  function changed() { editRevision++;draftState(true);dirty.textContent = 'Unsaved';scheduleShadowCheck(false);paintActionCompatibility();if(validationAttempted)paintRuleErrors(); }
   function confirmDelete(title, apply) {
    ui.showModal(title, [E('p', {}, ['Remove from the configuration?']), E('div', { 'class':'right' }, [
     E('button', { type:'button', 'class':'cbi-button cbi-button-neutral', click:function() { ui.hideModal(); } }, ['Cancel']),
@@ -513,7 +537,8 @@ return view.extend({
     if (!Array.isArray(nodes)) throw new Error('Local nodes must be a JSON array');
     var phase = 'validate';
     return checked(api.validate(clean)).then(function(validation) {
-     renderShadowing(validation && validation.shadowing);
+     lastShadowing = Array.isArray(validation && validation.shadowing) ? validation.shadowing : [];
+     renderShadowing(lastShadowing);
      phase = 'save';
      return checked(api.save(clean,nodes,revision)).then(function(result) {
       if (!result || typeof result.revision !== 'string' || !result.revision) throw new Error('Save not confirmed: missing configuration revision.');
@@ -577,19 +602,32 @@ return view.extend({
    change: submitSource, blur: submitSource,
    keydown: function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); submitSource(); } }
   });
-  function shadowingList(items) {
+  function shadowingList(items, allowActions) {
    if (!Array.isArray(items) || !items.length) return null;
    var hasWarning = items.some(function(f) { return f && f.severity === 'warning'; });
    return E('div', { 'class': 'nk-shadowing', 'data-severity': hasWarning ? 'warning' : 'info' }, [
     E('strong', {}, [hasWarning ? 'Rule shadowing warnings' : 'Redundant rules']),
     E('ul', {}, items.map(function(f) {
      var sev = f && f.severity === 'warning' ? 'warning' : 'info';
-     return E('li', { 'data-severity': sev }, [f && f.message || '']);
+     var children = [E('span', { 'class': 'nk-shadowing-text' }, [f && f.message || ''])];
+     if (allowActions && sev === 'warning' && f && f.safeToMove && Number.isInteger(f.ruleIndex) && Number.isInteger(f.shadowedBy) && f.ruleIndex > f.shadowedBy && config.rules[f.ruleIndex] && config.rules[f.shadowedBy]) {
+      var targetNum = f.shadowedBy + 1;
+      children.push(E('button', {
+       type: 'button',
+       'class': 'cbi-button cbi-button-action nk-action nk-shadowing-fix',
+       click: function() {
+        if (busy) return;
+        moveRule(f.ruleIndex, f.shadowedBy);
+        scheduleShadowCheck(true);
+       }
+      }, ['Move above Rule ' + targetNum]));
+     }
+     return E('li', { 'data-severity': sev, 'class': 'nk-shadowing-item' }, children);
     }))
    ]);
   }
   function renderShadowing(items) {
-   var section = shadowingList(items);
+   var section = shadowingList(items, true);
    if (!section) {
     shadowingBox.hidden = true;
     shadowingBox.removeAttribute('data-severity');
@@ -602,7 +640,7 @@ return view.extend({
   }
   function renderDiagnostics(result) {
    var labels = { ok: 'Done', error: 'Error', warning: 'Warning', skipped: 'Skipped', pending: 'Pending' };
-   var shadowSection = shadowingList(result.shadowing);
+   var shadowSection = shadowingList(result.shadowing, false);
    var children = [E('p', { role: 'status' }, [result.ok ? 'Check passed' + ((result.steps || []).some(function(s) { return s.state === 'warning'; }) ? ' with warnings' : '') : 'Check failed']),
     E('ol', { 'class': 'nk-diagnostic-steps' }, (result.steps || []).map(function(step) {
      var row = E('details', { 'data-step': step.id, 'data-state': step.state }, [
@@ -656,6 +694,8 @@ return view.extend({
     ruleLabel = 'Encrypted DNS block';
    } else if (res.matched && res.reason && res.reason.indexOf('killSwitch') === 0) {
     ruleLabel = 'Kill-switch FakeDNS block';
+   } else if (res.matched && res.reason && res.reason.indexOf('zapret L7 fallback') === 0) {
+    ruleLabel = 'Zapret L7 fallback';
    } else {
     ruleLabel = 'Default policy';
    }
@@ -959,8 +999,240 @@ return view.extend({
     if (probeQueue.indexOf(rule)<0) probeQueue.push(rule); runProbeQueue();
    },delay || 0);
   }
+  var dnsUpstreamPresets = [
+   ['', 'Router default (127.0.0.1 — local/ISP DNS)'],
+   ['https+local://1.1.1.1/dns-query', 'Cloudflare DoH (1.1.1.1)'],
+   ['tls+local://1.1.1.1:853', 'Cloudflare DoT (1.1.1.1:853)'],
+   ['https+local://9.9.9.9/dns-query', 'Quad9 DoH (9.9.9.9)'],
+   ['https+local://94.140.14.14/dns-query', 'AdGuard DoH (94.140.14.14)']
+  ];
+  function isPresetDNSURL(value) {
+   return dnsUpstreamPresets.some(function(item) { return item[0] === value; });
+  }
+  function dnsUpstreamEditor() {
+   var savedURL = (config.transparent.dnsUpstreamURL || '').trim();
+   var isCustom = savedURL !== '' && !isPresetDNSURL(savedURL);
+   var testSeq = 0;
+   var statusEl = E('small', { 'class': 'nk-probe-result nk-dns-test-status', role: 'status', 'aria-live': 'polite', 'data-state': 'idle' });
+   var customInput = input(isCustom ? savedURL : '', function(v) {
+    resetStatus();
+    if (presetSel.value === '__custom__') networkValue('dnsUpstreamURL', v);
+   });
+   customInput.setAttribute('placeholder', 'https+local://1.1.1.1/dns-query');
+   customInput.setAttribute('aria-label', 'Custom encrypted DNS upstream URL');
+   customInput.hidden = !isCustom;
+   function resetStatus() {
+    testSeq++;
+    statusEl.setAttribute('data-state', 'idle');
+    statusEl.title = '';
+    domReplace(statusEl, []);
+    testBtn.disabled = false;
+    testBtn.setAttribute('aria-busy', 'false');
+   }
+   function currentDNSURL() {
+    return presetSel.value === '__custom__' ? (customInput.value || '').trim() : presetSel.value;
+   }
+   var presetSel = select(isCustom ? '__custom__' : savedURL,
+    dnsUpstreamPresets.concat([['__custom__', 'Custom URL...']]),
+    function(value) {
+     resetStatus();
+     if (value === '__custom__') {
+      customInput.hidden = false;
+      networkValue('dnsUpstreamURL', customInput.value || '');
+      customInput.focus();
+     } else {
+      customInput.hidden = true;
+      networkValue('dnsUpstreamURL', value);
+     }
+    });
+   var testBtn = E('button', {
+    type: 'button',
+    'class': 'cbi-button cbi-button-neutral nk-action nk-dns-test',
+    'aria-busy': 'false',
+    click: function() {
+     var target = currentDNSURL();
+     if (presetSel.value === '__custom__' && !target) {
+      resetStatus();
+      var emptyMsg = 'Enter a custom https+local:// or tls+local:// URL';
+      statusEl.setAttribute('data-state', 'error');
+      statusEl.title = emptyMsg;
+      domReplace(statusEl, [picker.icon('circle-x'), document.createTextNode(emptyMsg)]);
+      customInput.focus();
+      return;
+     }
+     var seq = ++testSeq;
+     var upstream = (config.transparent.dnsUpstream || '127.0.0.1').trim();
+     var allowIPv6 = !!config.transparent.ipv6;
+     testBtn.disabled = true;
+     testBtn.setAttribute('aria-busy', 'true');
+     statusEl.setAttribute('data-state', 'pending');
+     statusEl.title = '';
+     domReplace(statusEl, [picker.icon('loader-circle'), document.createTextNode('Testing…')]);
+     api.test_dns(target, upstream, allowIPv6).then(function(res) {
+      if (seq !== testSeq || !statusEl.isConnected) return;
+      if (res && res.ok) {
+       statusEl.setAttribute('data-state', 'ok');
+       statusEl.title = (target ? '' : (upstream + ':53 · ')) + (res.answersCount || 0) + ((res.answersCount === 1) ? ' answer' : ' answers');
+       domReplace(statusEl, [picker.icon('circle-check'), document.createTextNode('OK · ' + (res.latencyMs || 0) + ' ms')]);
+      } else {
+       var errText = (res && res.error) || 'DNS test failed';
+       statusEl.setAttribute('data-state', 'error');
+       statusEl.title = errText;
+       domReplace(statusEl, [picker.icon('circle-x'), document.createTextNode(errText)]);
+      }
+     }).catch(function(err) {
+      if (seq !== testSeq || !statusEl.isConnected) return;
+      var msg = (err && err.message) || String(err || 'DNS test failed');
+      statusEl.setAttribute('data-state', 'error');
+      statusEl.title = msg;
+      domReplace(statusEl, [picker.icon('circle-x'), document.createTextNode(msg)]);
+     }).finally(function() {
+      if (seq !== testSeq) return;
+      testBtn.disabled = false;
+      testBtn.setAttribute('aria-busy', 'false');
+     });
+    }
+   }, [picker.icon('refresh-cw'), 'Test DNS']);
+   presetSel.setAttribute('aria-label', 'Encrypted DNS upstream URL');
+   return E('div', { 'class': 'nk-dns-preset' }, [
+    E('div', { 'class': 'nk-dns-preset-row' }, [presetSel, testBtn, statusEl]),
+    customInput
+   ]);
+  }
+  function openExitCheckModal(servers, title) {
+   var targets = (servers || []).filter(function(s) { return s && s.id; });
+   if (!targets.length) return;
+   var closed = false, running = false;
+   var statusLine = E('p', { 'class': 'nk-exit-status', role: 'status', 'aria-live': 'polite' });
+   var urlInput = E('input', {
+    type: 'url',
+    'class': 'cbi-input-text',
+    placeholder: 'https://example.com',
+    'aria-label': 'URL to test through selected server',
+    keydown: function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); runCheck('url'); } }
+   });
+   var rowEls = {};
+   var listEl = E('ul', { 'class': 'nk-exit-list' }, targets.map(function(server) {
+    var outcome = E('div', { 'class': 'nk-exit-outcome', 'data-state': 'idle' });
+    rowEls[server.id] = outcome;
+    var region = picker.country(server);
+    return E('li', { 'class': 'nk-exit-item' }, [
+     E('span', { 'class': 'nk-exit-server' }, [
+      picker.flag(region, config.picker.emojiStyle),
+      E('span', {}, [server.name || server.tag || server.id])
+     ]),
+     outcome
+    ]);
+   }));
+   function isClosed() { return closed || !listEl.isConnected; }
+   function setBusy(state) {
+    running = state;
+    exitBtn.disabled = state;
+    urlBtn.disabled = state;
+    exitBtn.setAttribute('aria-busy', String(state));
+    urlBtn.setAttribute('aria-busy', String(state));
+   }
+   function renderOutcome(el, mode, res, errMsg) {
+    if (errMsg) {
+     el.setAttribute('data-state', 'error');
+     domReplace(el, [picker.icon('circle-x'), E('span', {}, [probeErrorText(errMsg)])]);
+     return;
+    }
+    if (!res) {
+     el.setAttribute('data-state', 'pending');
+     domReplace(el, [picker.icon('loader-circle'), E('span', {}, ['Checking…'])]);
+     return;
+    }
+    if (mode === 'url') {
+     var isRedirect = res.statusCode >= 300 && res.statusCode < 400;
+     var ok = !!res.ok;
+     var label = res.statusCode ? ('HTTP ' + res.statusCode + ' · ' + (res.latencyMs || 0) + ' ms') : (res.error || 'Failed');
+     var iconName = ok ? (isRedirect ? 'arrow-right' : 'circle-check') : 'circle-x';
+     var parts = [picker.icon(iconName), E('span', {}, [
+      label,
+      isRedirect && res.finalURL ? E('small', { 'class': 'nk-exit-redirect' }, ['→ ' + res.finalURL]) : ''
+     ].filter(Boolean))];
+     el.setAttribute('data-state', ok ? 'ok' : 'error');
+     domReplace(el, parts);
+     return;
+    }
+    if (res.ok) {
+     var cc = (res.countryCode || '').toUpperCase();
+     var text = [cc, res.exitIP, (res.latencyMs || 0) + ' ms'].filter(Boolean).join(' · ');
+     var children = [picker.icon('circle-check')];
+     if (cc && cc !== 'XX' && cc !== 'T1') children.push(picker.flag(picker.country({ location: { countryCode: cc } }), config.picker.emojiStyle));
+     children.push(E('span', {}, [text]));
+     el.setAttribute('data-state', 'ok');
+     domReplace(el, children);
+    } else {
+     el.setAttribute('data-state', 'error');
+     domReplace(el, [picker.icon('circle-x'), E('span', {}, [res.error || 'Exit check failed'])]);
+    }
+   }
+   function runCheck(mode) {
+    if (isClosed() || running) return;
+    var testURL = mode === 'url' ? (urlInput.value || '').trim() : '';
+    if (mode === 'url' && !testURL) {
+     statusLine.textContent = 'Enter an HTTP or HTTPS URL to test through the selected server.';
+     urlInput.focus();
+     return;
+    }
+    setBusy(true);
+    statusLine.textContent = mode === 'url' ? ('Testing ' + testURL + '…') : 'Checking exit IP and country…';
+    targets.forEach(function(s) { renderOutcome(rowEls[s.id], mode, null, ''); });
+    var refs = targets.map(function(s) { return s.id; });
+    function requestBatch(batchRefs, attempt) {
+     if (isClosed()) return Promise.resolve({ results: {} });
+     return checked(api.check_exit(batchRefs, mode, testURL)).then(function(result) {
+      if (!result || !result.results) throw new Error('No response from the router');
+      return result;
+     }).catch(function(err) {
+      var msg = (err && err.message) || String(err);
+      if (attempt < 5 && /already running/i.test(msg)) {
+       return new Promise(function(resolve) { setTimeout(resolve, 1000 * (attempt + 1)); }).then(function() { return requestBatch(batchRefs, attempt + 1); });
+      }
+      throw err;
+     });
+    }
+    function next(offset) {
+     if (isClosed() || offset >= refs.length) return Promise.resolve();
+     var batchRefs = refs.slice(offset, offset + 4);
+     return requestBatch(batchRefs, 0).then(function(result) {
+      if (isClosed()) return;
+      batchRefs.forEach(function(id) {
+       var entry = result.results && result.results[id];
+       renderOutcome(rowEls[id], mode, entry, entry ? '' : 'No result returned');
+      });
+     }).catch(function(err) {
+      if (isClosed()) return;
+      var msg = (err && err.message) || String(err);
+      batchRefs.forEach(function(id) { renderOutcome(rowEls[id], mode, null, msg); });
+     }).then(function() { return next(offset + 4); });
+    }
+    next(0).then(function() {
+     if (!isClosed()) statusLine.textContent = mode === 'url' ? 'URL test finished.' : 'Exit check finished.';
+    }).finally(function() {
+     if (!isClosed()) setBusy(false);
+    });
+   }
+   var exitBtn = E('button', { type: 'button', 'class': 'cbi-button cbi-button-apply nk-action', click: function() { runCheck('exit'); } }, [picker.icon('globe'), 'Check exit IP']);
+   var urlBtn = E('button', { type: 'button', 'class': 'cbi-button cbi-button-neutral nk-action', click: function() { runCheck('url'); } }, [picker.icon('search'), 'Test URL']);
+   var closeBtn = E('button', { type: 'button', 'class': 'cbi-button cbi-button-neutral', click: function() { closed = true; ui.hideModal(); } }, ['Close']);
+   var modal = ui.showModal(title || 'Check VPN exit & URL', [
+    E('p', {}, ['Checks run on demand through each selected server without interrupting active traffic or adding background polling.']),
+    E('div', { 'class': 'nk-exit-controls' }, [exitBtn, urlInput, urlBtn]),
+    statusLine,
+    listEl,
+    E('div', { 'class': 'right' }, [closeBtn])
+   ], 'nk-exit-modal');
+   if (modal && modal.addEventListener) {
+    modal.addEventListener('remove', function() { closed = true; });
+   }
+   runCheck('exit');
+  }
   var zapretL7Protocols = ['http', 'tls', 'quic', 'wireguard', 'dht', 'discord', 'stun', 'unknown'];
   var zapretL7UDPOnly = { quic: true, wireguard: true, dht: true, discord: true, stun: true };
+  var zapretL7Domainless = { wireguard: true, dht: true, discord: true, stun: true, unknown: true };
   function ruleHasActiveTransport(rule, action) {
    var conditions = ruleMatchers(rule);
    if (!conditions.transport) return false;
@@ -1218,6 +1490,57 @@ return view.extend({
    var previewStatus=E('small',{role:'status'});
    var previewSearchWrap=E('div',{'class':'nk-geo-preview-search'},[previewSearch]);
    previewPane.append(previewHeader,previewMeta,previewSearchWrap,previewStatus,previewBody);
+   function parseSetSelector(id) {
+    var s=String(id||'').toLowerCase(),colon=s.indexOf(':');
+    if(colon<0)return null;
+    var k=s.slice(0,colon),rest=s.slice(colon+1),at=rest.indexOf('@');
+    return {id:s,kind:k,base:at<0?rest:rest.slice(0,at),attr:at<0?'':rest.slice(at+1)};
+   }
+   function setsOverlap(a, b) {
+    var pa=parseSetSelector(a),pb=parseSetSelector(b);
+    if(!pa||!pb)return false;
+    if(pa.id===pb.id)return true;
+    if(pa.base!==pb.base)return false;
+    if(pa.kind==='geosite'&&pb.kind==='geosite')return pa.attr===''||pb.attr==='';
+    if(pa.kind==='mixed'&&pb.kind!=='mixed')return true;
+    if(pb.kind==='mixed'&&pa.kind!=='mixed')return true;
+    return false;
+   }
+   function setOverlapInfo(id) {
+    var currentRuleIdx=config.rules.indexOf(rule);
+    if(Array.isArray(lastShadowing)){
+     for(var si=0;si<lastShadowing.length;si++){
+      var f=lastShadowing[si];
+      if(f&&f.severity==='warning'&&f.ruleIndex===currentRuleIdx&&f.item===id){
+       return {text:'Shadowed by Rule '+(f.shadowedBy+1),cls:'is-warn',title:f.message||('Shadowed by Rule '+(f.shadowedBy+1))};
+      }
+     }
+    }
+    for(var ri=0;ri<config.rules.length;ri++){
+     if(ri===currentRuleIdx)continue;
+     var other=config.rules[ri];
+     if(!other||!ruleMatchers(other).sets)continue;
+     var otherSets=other.sets||[];
+     for(var oj=0;oj<otherSets.length;oj++){
+      if(setsOverlap(otherSets[oj],id)){
+       var label='Overlaps Rule '+(ri+1)+(other.name?' ('+other.name+')':'');
+       return {text:otherSets[oj]===id?'In Rule '+(ri+1):'Overlaps Rule '+(ri+1),cls:'is-warn',title:label+': '+otherSets[oj]};
+      }
+     }
+    }
+    return null;
+   }
+   function geoTraitBadge(item) {
+    if(!item||(item.kind!=='geosite'&&item.kind!=='mixed'))return null;
+    var full=item.fullCount||0,dom=item.domainCount||0,rx=item.regexpCount||0,kw=item.keywordCount||0;
+    var domTotal=full+dom+rx+kw;
+    if(!domTotal)return null;
+    if(full>0&&full===domTotal)return {text:full+(full===1?' exact host':' exact hosts'),cls:'is-warn',title:'Exact hostnames only — subdomains are not included'};
+    if(full>0&&full*100>=domTotal*60)return {text:full+'/'+domTotal+' exact hosts',cls:'is-warn',title:'Mostly exact hostnames (no wildcard subdomains)'};
+    if(rx>0||kw>0)return {text:(rx+kw)+((rx+kw)===1?' pattern':' patterns'),cls:'is-warn',title:'Contains regexp or keyword entries (Xray VPN only)'};
+    if(dom>0&&dom===domTotal)return {text:dom+(dom===1?' wildcard domain':' wildcard domains'),cls:'is-ok',title:'Matches each domain and all its subdomains'};
+    return {text:dom+' wild · '+full+' exact',cls:'',title:dom+' wildcard domain(s) (with subdomains) and '+full+' exact host(s)'};
+   }
    function findItem(id) {
     var list=geoCatalogue&&geoCatalogue.items||[];
     for(var i=0;i<list.length;i++)if(list[i].id===id)return list[i];
@@ -1245,23 +1568,33 @@ return view.extend({
     var item=findItem(previewID),selected=(rule.sets||[]).indexOf(previewID)>=0,blocked=isSetBlocked(item);
     var compatText=item.unsupported?'Unavailable':item.zapret?'Zapret OK':'Xray (VPN) only';
     var compatClass=item.unsupported?'is-error':item.zapret?'is-ok':'is-warn';
+    var titleChildren=[E('strong',{},[geoDisplay(item)]),E('span',{'class':'nk-geo-badge '+compatClass},[compatText])];
+    var trait=geoTraitBadge(item);
+    if(trait)titleChildren.push(E('span',{'class':'nk-geo-badge '+trait.cls,title:trait.title},[trait.text]));
+    var overlap=setOverlapInfo(item.id);
+    if(overlap)titleChildren.push(E('span',{'class':'nk-geo-badge '+overlap.cls,title:overlap.title},[overlap.text]));
     var toggleBtn=E('button',{type:'button','class':'cbi-button '+(selected?'cbi-button-neutral':'cbi-button-action')+' nk-action',
      disabled:blocked&&!selected?'':null,
      title:item.unsupported||(blocked?'Set is only supported by Xray (VPN)':null),
      click:function(){toggleSet(item);}},[selected?'Remove from rule':'Add to rule']);
     domReplace(previewHeader,[
-     E('div',{'class':'nk-geo-preview-title'},[E('strong',{},[geoDisplay(item)]),E('span',{'class':'nk-geo-badge '+compatClass},[compatText])]),
+     E('div',{'class':'nk-geo-preview-title'},titleChildren),
      toggleBtn
     ]);
     previewSearchWrap.hidden=!!item.unsupported;
    }
    function renderPreviewData(data, append) {
     var breakdown=data.breakdown||{};
-    var order=[['domain','domain'],['full','full'],['plain','plain'],['regexp','regexp'],['ipv4','IPv4'],['ipv6','IPv6']];
-    domReplace(previewMeta,order.filter(function(p){return breakdown[p[0]]>0;}).map(function(p){
-     var warn=p[0]==='plain'||p[0]==='regexp';
+    var order=[['domain','wildcard domains'],['full','exact hosts'],['plain','keywords'],['regexp','regexp'],['ipv4','IPv4'],['ipv6','IPv6']];
+    var chips=order.filter(function(p){return breakdown[p[0]]>0;}).map(function(p){
+     var warn=p[0]==='plain'||p[0]==='regexp'||(p[0]==='full'&&(breakdown.full||0)*100>=((breakdown.full||0)+(breakdown.domain||0)+(breakdown.plain||0)+(breakdown.regexp||0))*60);
      return E('span',{'class':'nk-geo-chip'+(warn?' is-warn':'')},[breakdown[p[0]]+' '+p[1]]);
-    }));
+    });
+    var domSum=(breakdown.full||0)+(breakdown.domain||0)+(breakdown.plain||0)+(breakdown.regexp||0);
+    if((breakdown.full||0)>0&&(breakdown.full||0)*100>=domSum*60){
+     chips.push(E('small',{'class':'nk-geo-trait-note'},['Mostly exact hosts: matches only listed hostnames, not arbitrary subdomains.']));
+    }
+    domReplace(previewMeta,chips);
     if(data.unsupported){
      previewSearchWrap.hidden=true;
      previewStatus.textContent=data.unsupported;
@@ -1321,11 +1654,19 @@ return view.extend({
     message.textContent=items.length ? 'Showing '+Math.min(limit,items.length)+' of '+items.length : geoCatalogue && geoCatalogue.message || 'Nothing found';
     domReplace(results,items.slice(0,limit).map(function(item) {
      var selected=(rule.sets||[]).indexOf(item.id)>=0,unsupported=isSetBlocked(item);
-     var toggleBtn=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-geo-result','aria-pressed':String(selected),disabled:unsupported&&!selected?'':null,
+     var trait=geoTraitBadge(item),overlap=setOverlapInfo(item.id);
+     var nameChildren=[E('span',{},[selected?'✓ ':'',geoDisplay(item)])];
+     if(trait||overlap){
+      var badges=[];
+      if(trait)badges.push(E('span',{'class':'nk-geo-badge '+trait.cls,title:trait.title},[trait.text]));
+      if(overlap)badges.push(E('span',{'class':'nk-geo-badge '+overlap.cls,title:overlap.title},[overlap.text]));
+      nameChildren.push(E('span',{'class':'nk-geo-result-meta'},badges));
+     }
+     var toggleBtn=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-geo-result'+(overlap?' is-overlap':''),'aria-pressed':String(selected),disabled:unsupported&&!selected?'':null,
       title:item.unsupported|| (unsupported?'Set is only supported by Xray (VPN)':null),click:function(){
        toggleSet(item);
        if(previewID!==item.id){previewQuery='';previewSearch.value='';loadPreview(item.id,0,false);}
-      }},[E('span',{},[selected?'✓ ':'',geoDisplay(item)]),E('small',{},[item.count + (item.unsupported?' · unavailable':unsupported?' · Xray (VPN) only':'')])]);
+      }},[E('span',{'class':'nk-geo-result-main'},nameChildren),E('small',{},[item.count + (item.unsupported?' · unavailable':unsupported?' · Xray (VPN) only':'')])]);
      var inspectBtn=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-geo-inspect','aria-label':'Inspect '+item.id,title:'Show contents',
       click:function(){previewQuery='';previewSearch.value='';loadPreview(item.id,0,false);}},[picker.icon('eye')]);
      return E('div',{'class':'nk-geo-row'+(previewID===item.id?' is-previewing':'')},[toggleBtn,inspectBtn]);
@@ -1565,8 +1906,11 @@ return view.extend({
    var selected=rule.zapretL7||[];
    return E('div',{'class':'nk-l7-chips'},zapretL7Protocols.map(function(proto){
     var active=selected.indexOf(proto)>=0;
+    var tip=zapretL7Domainless[proto]
+     ? proto+': domainless raw-IP L7 (inspects unmatched UDP traffic after VPN/block/direct rules when no IP/CIDR is set)'
+     : proto+': domain-bearing L7 (carries Host/SNI)';
     return E('button',{type:'button','class':'cbi-button '+(active?'cbi-button-action is-active':'cbi-button-neutral')+' nk-action nk-l7-chip',
-     'data-l7-proto':proto,'aria-pressed':String(active),
+     'data-l7-proto':proto,'aria-pressed':String(active),title:tip,
      click:function(){
       var cur=(rule.zapretL7||[]).slice(),idx=cur.indexOf(proto);
       if(idx>=0)cur.splice(idx,1);else cur.push(proto);
@@ -1634,8 +1978,9 @@ return view.extend({
        ]:[],
        footer:E('div',{'class':'nk-assigned-footer'},[
         E('small',{'class':'nk-source'},[sourceTitle(server.source)]),
+        server.id?E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-server-exit','aria-label':'Check exit IP or test URL for '+(server.name||server.tag||'server'),title:'Check exit / Test URL',click:function(){openExitCheckModal([server],'Check exit · '+(server.name||server.tag||'Server'));}},[picker.icon('globe')]):'',
         E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-unlink','aria-label':'Remove server from rule',title:'Remove from rule',click:function(){removeServer(i,memberIndex);}},[picker.icon('x')])
-       ]),
+       ].filter(Boolean)),
        onReorder:function(id,target) { if (!busy) reorderServer(i,id,target); } })
       ]);
      }))
@@ -1660,11 +2005,15 @@ return view.extend({
     }
     var addServer = E('button', { type:'button', 'class':'cbi-button cbi-button-neutral nk-action', 'data-choose-rule':String(i),
      click:function() { chooseRule(i); } }, [picker.icon('server'), chosen.length ? 'Add server' : 'Select server']);
+    var checkExitBtn=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-action nk-exit-check',
+     title:'Check exit IP, country, or test a URL through these servers',
+     disabled:!chosen.length?'':null,
+     click:function(){if(!busy&&chosen.length)openExitCheckModal(chosen,'Check exit · '+ruleName(r,i));}},[picker.icon('globe'),'Check exit']);
     var refreshServers=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-action nk-server-refresh',
      'aria-label':'Refresh server checks',title:'Refresh server checks','aria-busy':String(!!(state.probe&&state.probe.pending)),
      disabled:!chosen.length||state.probe&&state.probe.pending?'':null,
      click:function(){if(!busy&&chosen.length&&!(state.probe&&state.probe.pending))checkRule(r);}},[picker.icon('refresh-cw')]);
-    var serverButtons=E('div',{'class':'nk-server-buttons'},[addServer,refreshServers]);
+    var serverButtons=E('div',{'class':'nk-server-buttons'},[addServer,checkExitBtn,refreshServers]);
     var serverToolbar = '';
     if (r.action === 'proxy') {
      if (selection) {
@@ -1677,9 +2026,9 @@ return view.extend({
      field('Network', select(r.network||'', [['','Any (TCP + UDP)'],['tcp','TCP only'],['udp','UDP only'],['tcp,udp','TCP + UDP']], function(value){
       if(value)r.network=value;else delete r.network;
       changed();paintActionCompatibility();
-     }), 'Optional L4 protocol filter combined with AND against destination matchers (domains/IPs/sets).'),
-     field('Ports', portsEditor(r), 'Optional port or range list (comma/space separated, e.g. 443, 19294-19344, 50000-65535).'),
-     r.action==='zapret' ? field('Zapret L7 protocols', zapretL7Editor(r,i), 'Active only for the Zapret action. Selected protocols emit top-priority nfqws --filter-l7 profiles without hostlist/ipset.') : ''
+     }), 'Optional L4 protocol filter combined with AND against destination matchers (domains/IPs/sets/lists). Also restricts scope of domainless Zapret L7 fallback.'),
+     field('Ports', portsEditor(r), 'Optional port or range list (comma/space separated, e.g. 443, 19294-19344, 50000-65535). Also restricts scope of domainless Zapret L7 fallback.'),
+     r.action==='zapret' ? field('Zapret L7 protocols', zapretL7Editor(r,i), 'Active only for the Zapret action. Selected protocols emit top-priority nfqws --filter-l7 profiles without hostlist/ipset. Enabling domainless L7 (discord, stun, wireguard, dht, unknown) without IP/CIDR automatically inspects unmatched UDP voice/media traffic after all VPN, block, and direct rules (before default "direct"), without breaking VPN or TCP/domain rules. Use Network/Ports to restrict scope; when default action is "block", explicit destination IPs or IP sets/lists are required.') : ''
     ].filter(Boolean)));
 
     return E('section', { 'class': 'cbi-section nk-rule', 'data-rule-index': String(i),
@@ -1815,7 +2164,7 @@ return view.extend({
      settingField('Internal Xray port',input(config.transparent.port||12345,function(v){networkValue('port',Number(v));},'number'), 'Nadkop forwards TCP/UDP traffic of the selected devices here. 12345 by default. Change it if another service occupies the port.'),
      settingField('Internal DNS port',input(config.transparent.dnsPort||1053,function(v){networkValue('dnsPort',Number(v));},'number'), 'Nadkop directs DNS queries of the selected devices here. 1053 by default. Nothing needs to change on clients.'),
      settingField('DNS for regular queries',input(config.transparent.dnsUpstream||'127.0.0.1',function(v){networkValue('dnsUpstream',v);}), 'IP of the DNS server used to resolve real site addresses. 127.0.0.1 is the DNS service of the router itself.'),
-     settingField('Encrypted DNS upstream URL',function(){var el=input(config.transparent.dnsUpstreamURL||'',function(v){networkValue('dnsUpstreamURL',v);});el.setAttribute('placeholder','https+local://1.1.1.1/dns-query');return el;}(), 'Optional encrypted DNS URL for Xray internal lookups: https+local://<IP>[:port][/path] or tls+local://<IP>[:port] (literal IP only, no hostnames). Leave empty to use the DNS IP above.'),
+     settingField('Encrypted DNS upstream URL',dnsUpstreamEditor(), 'Choose an encrypted DoH/DoT preset or enter a custom literal-IP URL (https+local://<IP>[:port][/path] or tls+local://<IP>[:port]). Click Test DNS to verify reachability from the router before saving.'),
      settingField('Local SOCKS port',input(config.socksPort||1080,function(v){config.socksPort=Number(v);changed();},'number'), 'Extra proxy for programs on the router itself: 127.0.0.1:1080 by default. No need to configure it on home network devices.')
     ]),
     E('details',{'class':'nk-settings-section'},[E('summary',{},['Appearance']),
@@ -1900,7 +2249,7 @@ return view.extend({
   poll.add(pollStatus, 5);
   poll.add(pollTune, 2);
   poll.add(pollUpdate, 3);
-  setTimeout(function(){if(root.isConnected){refreshTune();refreshUpdate();}},0);
+  setTimeout(function(){if(root.isConnected){scheduleShadowCheck(true);refreshTune();refreshUpdate();}},0);
   return root;
  }
 });

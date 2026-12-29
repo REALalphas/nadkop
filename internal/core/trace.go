@@ -256,6 +256,7 @@ func TraceWithAssets(c Config, nodes []Node, summaries []ServerSummary, geoPath,
 			})
 		}
 	}
+	fullMeta = append(fullMeta, plan.trailingMeta...)
 
 	result := TraceResult{
 		Target:        target,
@@ -356,6 +357,20 @@ func TraceWithAssets(c Config, nodes []Node, summaries []ServerSummary, geoPath,
 				parts = append(parts, "port="+meta.port)
 			}
 			reason = "l4 " + strings.Join(parts, " ")
+		case "zapretL7Fallback":
+			matched = true
+			parts := []string{}
+			if meta.network != "" {
+				parts = append(parts, "network="+meta.network)
+			}
+			if meta.port != "" {
+				parts = append(parts, "port="+meta.port)
+			}
+			if len(parts) > 0 {
+				reason = "zapret L7 fallback (" + strings.Join(parts, " ") + ")"
+			} else {
+				reason = "zapret L7 fallback"
+			}
 		}
 
 		if !matched {

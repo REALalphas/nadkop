@@ -40,52 +40,48 @@ func validateProbe(r request) (string, error) {
 	return r.URL, nil
 }
 
-func (b backend) probe(ctx context.Context, r request) (any, error) {
-	target, err := validateProbe(r)
-	if err != nil {
-		return nil, err
-	}
-	if err = os.MkdirAll(b.runtime, 0711); err != nil {
-		return nil, errors.New("Failed to prepare probe")
+func (b backend) withProbeXray(ctx context.Context, refs []string, fn func(setup core.ProbeSetup) error) error {
+	if err := os.MkdirAll(b.runtime, 0711); err != nil {
+		return errors.New("Failed to prepare probe")
 	}
 	lock, err := os.OpenFile(filepath.Join(b.runtime, "probe.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
-		return nil, errors.New("Failed to prepare probe")
+		return errors.New("Failed to prepare probe")
 	}
 	defer lock.Close()
 	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		return nil, errors.New("A probe is already running; retry in a few seconds")
+		return errors.New("A probe is already running; retry in a few seconds")
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	nodes, err := b.loadProbe(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := core.PrepareICMPDatagram(nodes); err != nil {
-		return nil, err
+		return err
 	}
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
-		return nil, errors.New("Failed to allocate probe port")
+		return errors.New("Failed to allocate probe port")
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
 	listener.Close()
-	setup, err := core.CompileProbe(nodes, r.Refs, port)
+	setup, err := core.CompileProbe(nodes, refs, port)
 	if err != nil {
-		return nil, errors.New("Failed to prepare Xray for probing")
+		return errors.New("Failed to prepare Xray for probing")
 	}
 	work, err := os.MkdirTemp(b.runtime, "probe.")
 	if err != nil {
-		return nil, errors.New("Failed to prepare probe")
+		return errors.New("Failed to prepare probe")
 	}
 	defer os.RemoveAll(work)
 	path := filepath.Join(work, "xray.json")
 	if err = os.WriteFile(path, setup.Xray, 0600); err != nil {
-		return nil, errors.New("Failed to prepare probe")
+		return errors.New("Failed to prepare probe")
 	}
 	cmd := exec.CommandContext(ctx, "/usr/bin/xray", "run", "-config", path)
 	if err = cmd.Start(); err != nil {
-		return nil, errors.New("Failed to start Xray for probing")
+		return errors.New("Failed to start Xray for probing")
 	}
 	done := make(chan struct{})
 	go func() { cmd.Wait(); close(done) }()
@@ -96,11 +92,11 @@ func (b backend) probe(ctx context.Context, r request) (any, error) {
 	for !ready {
 		select {
 		case <-done:
-			return nil, errors.New("Xray rejected the probe configuration")
+			return errors.New("Xray rejected the probe configuration")
 		case <-ctx.Done():
-			return nil, errors.New("Probe timed out")
+			return errors.New("Probe timed out")
 		case <-deadline.C:
-			return nil, errors.New("Xray did not start the probe")
+			return errors.New("Xray did not start the probe")
 		default:
 		}
 		conn, dialErr := net.DialTimeout("tcp", setup.Manifest.SOCKS, 80*time.Millisecond)
@@ -110,34 +106,47 @@ func (b backend) probe(ctx context.Context, r request) (any, error) {
 		} else {
 			select {
 			case <-ctx.Done():
-				return nil, errors.New("Probe timed out")
+				return errors.New("Probe timed out")
 			case <-time.After(40 * time.Millisecond):
 			}
 		}
 	}
-	results := map[string]core.ProbeResult{}
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	slots := make(chan struct{}, 4)
-	for _, member := range setup.Members {
-		wg.Add(1)
-		go func(member core.HealthMember) {
-			defer wg.Done()
-			select {
-			case slots <- struct{}{}:
-			case <-ctx.Done():
-				return
-			}
-			defer func() { <-slots }()
-			result := core.Probe(ctx, setup.Manifest, member, target)
-			mu.Lock()
-			results[member.ID] = result
-			mu.Unlock()
-		}(member)
+	return fn(setup)
+}
+
+func (b backend) probe(ctx context.Context, r request) (any, error) {
+	target, err := validateProbe(r)
+	if err != nil {
+		return nil, err
 	}
-	wg.Wait()
-	if ctx.Err() != nil {
-		return nil, errors.New("Probe timed out")
+	results := map[string]core.ProbeResult{}
+	if err := b.withProbeXray(ctx, r.Refs, func(setup core.ProbeSetup) error {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		slots := make(chan struct{}, 4)
+		for _, member := range setup.Members {
+			wg.Add(1)
+			go func(member core.HealthMember) {
+				defer wg.Done()
+				select {
+				case slots <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				defer func() { <-slots }()
+				result := core.Probe(ctx, setup.Manifest, member, target)
+				mu.Lock()
+				results[member.ID] = result
+				mu.Unlock()
+			}(member)
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			return errors.New("Probe timed out")
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return map[string]any{"results": results, "mode": r.Mode}, nil
 }

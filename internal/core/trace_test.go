@@ -399,3 +399,84 @@ func TestTraceNotesAndBarrierCaveat(t *testing.T) {
 		t.Fatalf("expected IP-only matching note, got: %s", ipNotes)
 	}
 }
+
+func TestTraceZapretL7TrailingFallbackAndScopedHostlist(t *testing.T) {
+	node := Node{Tag: "sub/vpn", Protocol: "freedom"}
+	cfg := Config{
+		Default:      "direct",
+		WANInterface: "eth0",
+		ZapretArgs:   []string{"--filter-tcp=80,443", "--dpi-desync=multidisorder"},
+		Transparent: TransparentSettings{
+			Enabled:           true,
+			Interfaces:        []string{"br-lan"},
+			Port:              12345,
+			DNSPort:           1053,
+			DNSUpstream:       "127.0.0.1",
+			BlockEncryptedDNS: true,
+		},
+		Rules: []Rule{
+			{
+				Name:     "Discord + QUIC",
+				Domains:  []string{"discord.com"},
+				ZapretL7: []string{"quic", "discord", "stun"},
+				Action:   "zapret",
+			},
+			{
+				Name:    "VPN",
+				Domains: []string{"vpn.example"},
+				Action:  "proxy",
+				Node:    "sub/vpn",
+			},
+		},
+	}
+
+	// 1. Later VPN rule on UDP is NOT hijacked by earlier domainless Zapret L7 rule.
+	vpnRes, err := Trace(cfg, []Node{node}, TraceRequest{Target: "vpn.example", Network: "udp", Port: 443, Protocol: "quic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vpnRes.Action != "proxy" || vpnRes.RuleIndex != 1 || vpnRes.OutboundTag != "sub/vpn" {
+		t.Fatalf("expected VPN rule to win for vpn.example UDP, got %+v", vpnRes)
+	}
+
+	// 2. Unmatched raw UDP IP hits trailing Zapret L7 fallback and matches the discord/stun nfqws profile.
+	voiceRes, err := Trace(cfg, []Node{node}, TraceRequest{Target: "198.51.100.20", Network: "udp", Port: 50005, Protocol: "discord"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !voiceRes.Matched || voiceRes.Action != "zapret" || !strings.HasPrefix(voiceRes.Reason, "zapret L7 fallback") {
+		t.Fatalf("expected trailing zapret L7 fallback match, got %+v", voiceRes)
+	}
+	if voiceRes.NFQWSProfile == nil || !voiceRes.NFQWSProfile.Matched || voiceRes.NFQWSProfile.Kind != "l7" || voiceRes.NFQWSProfile.Warning != "" {
+		t.Fatalf("expected discord L7 nfqws profile match without warning, got %+v", voiceRes.NFQWSProfile)
+	}
+
+	// 3. Domain-bearing QUIC L7 profile is scoped with --hostlist: discord.com matches it, unrelated domain does NOT.
+	discordQuic, err := Trace(cfg, []Node{node}, TraceRequest{Target: "media.discord.com", Network: "udp", Port: 443, Protocol: "quic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if discordQuic.Action != "zapret" || discordQuic.RuleIndex != 0 || discordQuic.NFQWSProfile == nil || !discordQuic.NFQWSProfile.Matched || !strings.Contains(discordQuic.NFQWSProfile.Summary, "hostlist") {
+		t.Fatalf("expected hostlist-scoped QUIC L7 match for discord.com, got %+v", discordQuic)
+	}
+
+	otherQuic, err := Trace(cfg, []Node{node}, TraceRequest{Target: "other.example", Network: "udp", Port: 443, Protocol: "quic"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherQuic.Action != "zapret" || !strings.HasPrefix(otherQuic.Reason, "zapret L7 fallback") {
+		t.Fatalf("expected trailing fallback for other.example UDP, got %+v", otherQuic)
+	}
+	if otherQuic.NFQWSProfile == nil || otherQuic.NFQWSProfile.Matched {
+		t.Fatalf("expected unrelated domain NOT to match hostlist-scoped QUIC profile, got %+v", otherQuic.NFQWSProfile)
+	}
+
+	// 4. Unrelated TCP traffic still falls through to default direct (trailing fallback is UDP-only).
+	otherTCP, err := Trace(cfg, []Node{node}, TraceRequest{Target: "other.example", Network: "tcp", Port: 443})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if otherTCP.Matched || otherTCP.Action != "direct" || otherTCP.Reason != "default" {
+		t.Fatalf("expected default direct for unrelated TCP, got %+v", otherTCP)
+	}
+}

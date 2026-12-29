@@ -48,19 +48,21 @@ func (t TransparentSettings) KillSwitchEnabled() bool {
 }
 
 type RuntimeSettings struct {
-	Transparent         TransparentSettings `json:"transparent"`
-	SOCKSPort           int                 `json:"socksPort"`
-	Health              bool                `json:"health"`
-	Zapret              bool                `json:"zapret"`
-	WANInterface        string              `json:"wanInterface,omitempty"`
-	UpdateIntervalHours int                 `json:"updateIntervalHours"`
-	HasIPRules          bool                `json:"hasIPRules,omitempty"`
-	IPOnDemandRisk      *IPOnDemandRisk     `json:"ipOnDemandRisk,omitempty"`
-	AutoUpdate          bool                `json:"autoUpdate,omitempty"`
-	UpdateCheckHours    int                 `json:"updateCheckHours,omitempty"`
-	GeoAutoUpdate       bool                `json:"geoAutoUpdate,omitempty"`
-	GeoUpdateHours      int                 `json:"geoUpdateHours,omitempty"`
-	RuleListsAutoUpdate bool                `json:"ruleListsAutoUpdate,omitempty"`
+	Transparent                TransparentSettings `json:"transparent"`
+	SOCKSPort                  int                 `json:"socksPort"`
+	Health                     bool                `json:"health"`
+	Zapret                     bool                `json:"zapret"`
+	WANInterface               string              `json:"wanInterface,omitempty"`
+	UpdateIntervalHours        int                 `json:"updateIntervalHours"`
+	HasIPRules                 bool                `json:"hasIPRules,omitempty"`
+	HasDomainRules             bool                `json:"hasDomainRules,omitempty"`
+	HasProxyOrBlockDomainRules bool                `json:"hasProxyOrBlockDomainRules,omitempty"`
+	IPOnDemandRisk             *IPOnDemandRisk     `json:"ipOnDemandRisk,omitempty"`
+	AutoUpdate                 bool                `json:"autoUpdate,omitempty"`
+	UpdateCheckHours           int                 `json:"updateCheckHours,omitempty"`
+	GeoAutoUpdate              bool                `json:"geoAutoUpdate,omitempty"`
+	GeoUpdateHours             int                 `json:"geoUpdateHours,omitempty"`
+	RuleListsAutoUpdate        bool                `json:"ruleListsAutoUpdate,omitempty"`
 }
 
 type IPOnDemandRisk struct {
@@ -87,7 +89,7 @@ func (r *IPOnDemandRisk) Warning(transparent TransparentSettings) string {
 	dnsDesc := "direct system DNS"
 	remediation := "Move proxy domain rules above IP rules unless early IP precedence is intentional."
 	if transparent.Enabled {
-		if validURL, err := validateDNSUpstreamURL(transparent.DNSUpstreamURL, transparent.IPv6); err == nil && validURL != "" {
+		if validURL, err := ValidateDNSUpstreamURL(transparent.DNSUpstreamURL, transparent.IPv6); err == nil && validURL != "" {
 			dnsDesc = fmt.Sprintf("encrypted dnsUpstreamURL (%s)", validURL)
 			remediation = "Move proxy domain rules above IP rules unless early IP precedence is intentional. Note: if this DoH/DoT IP is blocked by your ISP, Xray DNS fails closed rather than silently leaking to ISP DNS."
 		} else {
@@ -117,32 +119,52 @@ func (r *IPOnDemandRisk) Warning(transparent TransparentSettings) string {
 	)
 }
 
-// DNSUpstreamNote returns a non-secret operational note about Xray's internal
-// DNS upstream: fail-closed warning when dnsUpstreamURL is configured, or a
-// non-intrusive hint when IP rules exist with default 127.0.0.1 DNS and no URL.
-func (r RuntimeSettings) DNSUpstreamNote() string {
+// DNSUpstreamStatus returns a diagnostic state ("ok" or "warning") and a
+// non-secret operational message about Xray's internal DNS upstream.
+func (r RuntimeSettings) DNSUpstreamStatus() (state, detail string) {
 	if !r.Transparent.Enabled {
-		return ""
+		return "", ""
 	}
 	if r.Transparent.DNSUpstreamURL != "" {
-		validURL, err := validateDNSUpstreamURL(r.Transparent.DNSUpstreamURL, r.Transparent.IPv6)
+		validURL, err := ValidateDNSUpstreamURL(r.Transparent.DNSUpstreamURL, r.Transparent.IPv6)
 		if err != nil {
-			return ""
+			return "", ""
 		}
-		return fmt.Sprintf(
+		return "ok", fmt.Sprintf(
 			"Encrypted DNS upstream (%s) is configured: if this DoH/DoT IP is blocked by your ISP, Xray DNS fails closed rather than silently leaking to ISP DNS.",
 			validURL,
 		)
 	}
-	if r.HasIPRules && (r.Transparent.DNSUpstream == "" || r.Transparent.DNSUpstream == "127.0.0.1") {
-		return "IP rules are active (IPOnDemand) with dnsUpstream 127.0.0.1 and no dnsUpstreamURL. Consider setting an encrypted DNS upstream URL (https+local:// or tls+local://) or configuring router dnsmasq to use an encrypted resolver."
+	plainLocal := r.Transparent.DNSUpstream == "" || r.Transparent.DNSUpstream == "127.0.0.1" || r.Transparent.DNSUpstream == "::1"
+	if plainLocal && r.HasIPRules {
+		return "warning", "IP rules are active (IPOnDemand) with plaintext local DNS upstream (127.0.0.1 / router resolv.conf.auto) and no dnsUpstreamURL. Domains resolved during rule evaluation may leak to ISP DNS. Set transparent.dnsUpstreamURL to an encrypted upstream (https+local:// or tls+local://) or configure router dnsmasq to use an encrypted resolver."
 	}
-	return ""
+	if plainLocal && r.HasDomainRules {
+		return "warning", "Domain-based routing is active with plaintext local DNS upstream (127.0.0.1 / router resolv.conf.auto) and no dnsUpstreamURL. Non-IP queries and fallback lookups may go to ISP DNS. Set transparent.dnsUpstreamURL (https+local:// or tls+local://) or configure router dnsmasq to use an encrypted resolver."
+	}
+	return "", ""
+}
+
+// DNSUpstreamNote returns the operational message from DNSUpstreamStatus.
+func (r RuntimeSettings) DNSUpstreamNote() string {
+	_, detail := r.DNSUpstreamStatus()
+	return detail
+}
+
+// EncryptedDNSWarning warns when proxy or block domain rules are active while
+// transparent.blockEncryptedDNS is disabled.
+func (r RuntimeSettings) EncryptedDNSWarning() string {
+	if !r.Transparent.Enabled || r.Transparent.BlockEncryptedDNS || !r.HasProxyOrBlockDomainRules {
+		return ""
+	}
+	return "Proxy or block domain rules are active while 'Block public DoH resolvers' (blockEncryptedDNS) is disabled. Browser or device DoH/Secure DNS may bypass router routing rules; enable it in Settings if clients should fall back to router DNS."
 }
 
 var interfacePattern = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,15}$`)
 
-func validateLiteralDNSAddr(addr netip.Addr, ipv6 bool, field string) error {
+// ValidateLiteralDNSAddr checks that a literal DNS IP is valid for the given IPv6
+// setting and does not overlap FakeDNS pools.
+func ValidateLiteralDNSAddr(addr netip.Addr, ipv6 bool, field string) error {
 	if addr.Zone() != "" || addr.Is4In6() || addr.IsUnspecified() || addr.IsMulticast() || (!ipv6 && addr.Is6()) {
 		return fmt.Errorf("%s must be a literal, reachable DNS server IP", field)
 	}
@@ -152,7 +174,9 @@ func validateLiteralDNSAddr(addr netip.Addr, ipv6 bool, field string) error {
 	return nil
 }
 
-func validateDNSUpstreamURL(raw string, ipv6 bool) (string, error) {
+// ValidateDNSUpstreamURL validates and normalizes an encrypted DNS upstream URL
+// using Xray's literal-IP syntax (https+local:// or tls+local://).
+func ValidateDNSUpstreamURL(raw string, ipv6 bool) (string, error) {
 	if raw == "" {
 		return "", nil
 	}
@@ -197,7 +221,7 @@ func validateDNSUpstreamURL(raw string, ipv6 bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("dnsUpstreamURL must use a literal IP address, not a hostname")
 	}
-	if err := validateLiteralDNSAddr(addr, ipv6, "dnsUpstreamURL"); err != nil {
+	if err := ValidateLiteralDNSAddr(addr, ipv6, "dnsUpstreamURL"); err != nil {
 		return "", err
 	}
 	if portStr == "" && u.Host != host && !addr.Is6() {
@@ -241,11 +265,11 @@ func (c *Config) normalizeNetwork() error {
 	if err != nil {
 		return fmt.Errorf("dnsUpstream must be a literal, reachable DNS server IP")
 	}
-	if err := validateLiteralDNSAddr(addr, t.IPv6, "dnsUpstream"); err != nil {
+	if err := ValidateLiteralDNSAddr(addr, t.IPv6, "dnsUpstream"); err != nil {
 		return err
 	}
 	if t.DNSUpstreamURL != "" {
-		normalized, err := validateDNSUpstreamURL(t.DNSUpstreamURL, t.IPv6)
+		normalized, err := ValidateDNSUpstreamURL(t.DNSUpstreamURL, t.IPv6)
 		if err != nil {
 			return err
 		}
@@ -468,9 +492,10 @@ func networkNFTWithPlan(c Config, plan zapretNFTPlan) (string, string) {
 				legacy = map[string]string{"tcp": "80,443", "udp": "443"}
 			}
 		}
+		const zapretCTOriginalPacketsCap = "1-10"
 		emitQueueRule := func(markMatch, spec, protocol string) {
 			if match, err := portFilter(spec, protocol); err == nil {
-				fmt.Fprintf(&rules, "  oifname %q %s %s counter queue num 200 bypass comment \"nadkop:nfqws_queue\"\n", c.WANInterface, markMatch, match)
+				fmt.Fprintf(&rules, "  oifname %q %s %s ct original packets %s counter queue num 200 bypass comment \"nadkop:nfqws_queue\"\n", c.WANInterface, markMatch, match, zapretCTOriginalPacketsCap)
 			}
 		}
 		for _, protocol := range []string{"tcp", "udp"} {
