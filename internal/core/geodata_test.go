@@ -44,17 +44,32 @@ func TestGeoParsingCatalogueExpansionAndAtomicUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := map[string]bool{}
+	found := map[string]GeoItem{}
 	for _, item := range db.Catalogue() {
-		found[item.ID] = true
+		found[item.ID] = item
 		if item.ID == "geosite:regex" && item.Zapret {
 			t.Fatal("keyword allowed for Zapret")
 		}
 	}
 	for _, id := range []string{"mixed:service", "geosite:service@extra", "geoip:service"} {
-		if !found[id] {
+		if _, ok := found[id]; !ok {
 			t.Fatal("catalogue missing", id)
 		}
+	}
+	if svc := found["geosite:service"]; svc.Total != 2 || svc.DomainCount != 1 || svc.FullCount != 1 || svc.RegexpCount != 0 || svc.KeywordCount != 0 {
+		t.Fatalf("unexpected geosite:service composition: %+v", svc)
+	}
+	if attr := found["geosite:service@extra"]; attr.Total != 1 || attr.FullCount != 1 || attr.DomainCount != 0 {
+		t.Fatalf("unexpected geosite:service@extra composition: %+v", attr)
+	}
+	if rx := found["geosite:regex"]; rx.Total != 1 || rx.KeywordCount != 1 || rx.Zapret {
+		t.Fatalf("unexpected geosite:regex composition: %+v", rx)
+	}
+	if mx := found["mixed:service"]; mx.Total != 3 || mx.DomainCount != 1 || mx.FullCount != 1 {
+		t.Fatalf("unexpected mixed:service composition: %+v", mx)
+	}
+	if ipItem := found["geoip:service"]; ipItem.Total != 1 || ipItem.FullCount != 0 || ipItem.DomainCount != 0 {
+		t.Fatalf("unexpected geoip:service composition: %+v", ipItem)
 	}
 	domains, ips, err := db.Expand("mixed:service")
 	if err != nil || len(domains) != 2 || len(ips) != 1 || ips[0] != "127.0.0.1/32" {

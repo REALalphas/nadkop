@@ -48,19 +48,21 @@ func (t TransparentSettings) KillSwitchEnabled() bool {
 }
 
 type RuntimeSettings struct {
-	Transparent         TransparentSettings `json:"transparent"`
-	SOCKSPort           int                 `json:"socksPort"`
-	Health              bool                `json:"health"`
-	Zapret              bool                `json:"zapret"`
-	WANInterface        string              `json:"wanInterface,omitempty"`
-	UpdateIntervalHours int                 `json:"updateIntervalHours"`
-	HasIPRules          bool                `json:"hasIPRules,omitempty"`
-	IPOnDemandRisk      *IPOnDemandRisk     `json:"ipOnDemandRisk,omitempty"`
-	AutoUpdate          bool                `json:"autoUpdate,omitempty"`
-	UpdateCheckHours    int                 `json:"updateCheckHours,omitempty"`
-	GeoAutoUpdate       bool                `json:"geoAutoUpdate,omitempty"`
-	GeoUpdateHours      int                 `json:"geoUpdateHours,omitempty"`
-	RuleListsAutoUpdate bool                `json:"ruleListsAutoUpdate,omitempty"`
+	Transparent                TransparentSettings `json:"transparent"`
+	SOCKSPort                  int                 `json:"socksPort"`
+	Health                     bool                `json:"health"`
+	Zapret                     bool                `json:"zapret"`
+	WANInterface               string              `json:"wanInterface,omitempty"`
+	UpdateIntervalHours        int                 `json:"updateIntervalHours"`
+	HasIPRules                 bool                `json:"hasIPRules,omitempty"`
+	HasDomainRules             bool                `json:"hasDomainRules,omitempty"`
+	HasProxyOrBlockDomainRules bool                `json:"hasProxyOrBlockDomainRules,omitempty"`
+	IPOnDemandRisk             *IPOnDemandRisk     `json:"ipOnDemandRisk,omitempty"`
+	AutoUpdate                 bool                `json:"autoUpdate,omitempty"`
+	UpdateCheckHours           int                 `json:"updateCheckHours,omitempty"`
+	GeoAutoUpdate              bool                `json:"geoAutoUpdate,omitempty"`
+	GeoUpdateHours             int                 `json:"geoUpdateHours,omitempty"`
+	RuleListsAutoUpdate        bool                `json:"ruleListsAutoUpdate,omitempty"`
 }
 
 type IPOnDemandRisk struct {
@@ -117,27 +119,45 @@ func (r *IPOnDemandRisk) Warning(transparent TransparentSettings) string {
 	)
 }
 
-// DNSUpstreamNote returns a non-secret operational note about Xray's internal
-// DNS upstream: fail-closed warning when dnsUpstreamURL is configured, or a
-// non-intrusive hint when IP rules exist with default 127.0.0.1 DNS and no URL.
-func (r RuntimeSettings) DNSUpstreamNote() string {
+// DNSUpstreamStatus returns a diagnostic state ("ok" or "warning") and a
+// non-secret operational message about Xray's internal DNS upstream.
+func (r RuntimeSettings) DNSUpstreamStatus() (state, detail string) {
 	if !r.Transparent.Enabled {
-		return ""
+		return "", ""
 	}
 	if r.Transparent.DNSUpstreamURL != "" {
 		validURL, err := ValidateDNSUpstreamURL(r.Transparent.DNSUpstreamURL, r.Transparent.IPv6)
 		if err != nil {
-			return ""
+			return "", ""
 		}
-		return fmt.Sprintf(
+		return "ok", fmt.Sprintf(
 			"Encrypted DNS upstream (%s) is configured: if this DoH/DoT IP is blocked by your ISP, Xray DNS fails closed rather than silently leaking to ISP DNS.",
 			validURL,
 		)
 	}
-	if r.HasIPRules && (r.Transparent.DNSUpstream == "" || r.Transparent.DNSUpstream == "127.0.0.1") {
-		return "IP rules are active (IPOnDemand) with dnsUpstream 127.0.0.1 and no dnsUpstreamURL. Consider setting an encrypted DNS upstream URL (https+local:// or tls+local://) or configuring router dnsmasq to use an encrypted resolver."
+	plainLocal := r.Transparent.DNSUpstream == "" || r.Transparent.DNSUpstream == "127.0.0.1" || r.Transparent.DNSUpstream == "::1"
+	if plainLocal && r.HasIPRules {
+		return "warning", "IP rules are active (IPOnDemand) with plaintext local DNS upstream (127.0.0.1 / router resolv.conf.auto) and no dnsUpstreamURL. Domains resolved during rule evaluation may leak to ISP DNS. Set transparent.dnsUpstreamURL to an encrypted upstream (https+local:// or tls+local://) or configure router dnsmasq to use an encrypted resolver."
 	}
-	return ""
+	if plainLocal && r.HasDomainRules {
+		return "warning", "Domain-based routing is active with plaintext local DNS upstream (127.0.0.1 / router resolv.conf.auto) and no dnsUpstreamURL. Non-IP queries and fallback lookups may go to ISP DNS. Set transparent.dnsUpstreamURL (https+local:// or tls+local://) or configure router dnsmasq to use an encrypted resolver."
+	}
+	return "", ""
+}
+
+// DNSUpstreamNote returns the operational message from DNSUpstreamStatus.
+func (r RuntimeSettings) DNSUpstreamNote() string {
+	_, detail := r.DNSUpstreamStatus()
+	return detail
+}
+
+// EncryptedDNSWarning warns when proxy or block domain rules are active while
+// transparent.blockEncryptedDNS is disabled.
+func (r RuntimeSettings) EncryptedDNSWarning() string {
+	if !r.Transparent.Enabled || r.Transparent.BlockEncryptedDNS || !r.HasProxyOrBlockDomainRules {
+		return ""
+	}
+	return "Proxy or block domain rules are active while 'Block public DoH resolvers' (blockEncryptedDNS) is disabled. Browser or device DoH/Secure DNS may bypass router routing rules; enable it in Settings if clients should fall back to router DNS."
 }
 
 var interfacePattern = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,15}$`)
@@ -469,9 +489,10 @@ func networkNFTWithPlan(c Config, plan zapretNFTPlan) (string, string) {
 				legacy = map[string]string{"tcp": "80,443", "udp": "443"}
 			}
 		}
+		const zapretCTOriginalPacketsCap = "1-10"
 		emitQueueRule := func(markMatch, spec, protocol string) {
 			if match, err := portFilter(spec, protocol); err == nil {
-				fmt.Fprintf(&rules, "  oifname %q %s %s queue num 200 bypass\n", c.WANInterface, markMatch, match)
+				fmt.Fprintf(&rules, "  oifname %q %s %s ct original packets %s queue num 200 bypass\n", c.WANInterface, markMatch, match, zapretCTOriginalPacketsCap)
 			}
 		}
 		for _, protocol := range []string{"tcp", "udp"} {

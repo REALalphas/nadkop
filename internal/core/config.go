@@ -436,6 +436,57 @@ var allowedZapretL7 = map[string]string{
 	"unknown":   "both",
 }
 
+// Domainless L7 protocols never carry SNI/Host metadata that Xray can sniff
+// for domain-based routing, so raw-IP UDP flows require IP scope or a trailing
+// UDP fallback rule.
+var domainlessZapretL7 = map[string]bool{
+	"wireguard": true,
+	"dht":       true,
+	"discord":   true,
+	"stun":      true,
+	"unknown":   true,
+}
+
+func domainlessL7Protocols(l7 []string, network string) (tcp, udp []string) {
+	allowTCP := network == "" || strings.Contains(network, "tcp")
+	allowUDP := network == "" || strings.Contains(network, "udp")
+	for _, proto := range l7 {
+		if !domainlessZapretL7[proto] {
+			continue
+		}
+		switch allowedZapretL7[proto] {
+		case "tcp":
+			if allowTCP {
+				tcp = append(tcp, proto)
+			}
+		case "udp":
+			if allowUDP {
+				udp = append(udp, proto)
+			}
+		case "both":
+			if allowTCP {
+				tcp = append(tcp, proto)
+			}
+			if allowUDP {
+				udp = append(udp, proto)
+			}
+		}
+	}
+	return tcp, udp
+}
+
+func validateDomainlessZapretDefault(defaultAction string, ruleIndex int, r Rule, expandedIPCount int) error {
+	if defaultAction != "block" || r.Action != "zapret" || expandedIPCount > 0 {
+		return nil
+	}
+	dlTCP, dlUDP := domainlessL7Protocols(r.ZapretL7, r.Network)
+	domainless := uniqueStrings(append(dlTCP, dlUDP...))
+	if len(domainless) == 0 {
+		return nil
+	}
+	return ruleError(ruleIndex, "zapretL7", "Domainless Zapret L7 protocol(s) (%s) require explicit destination IP/CIDR or IP sets/lists when default action is \"block\". Add destination IPs/IP sets or switch default action to \"direct\".", strings.Join(domainless, ", "))
+}
+
 func defaultZapretUDPArgs() []string {
 	return []string{"--dpi-desync=fake", "--dpi-desync-repeats=6"}
 }

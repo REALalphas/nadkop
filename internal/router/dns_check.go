@@ -252,11 +252,11 @@ func testDNSDoH(ctx context.Context, u *url.URL, opts dnsCheckOptions) DNSCheckR
 		httpsURL.Path = "/dns-query"
 	}
 	transport := &http.Transport{
-		Proxy:                 nil,
-		DisableKeepAlives:     true,
-		TLSClientConfig:       opts.tlsConfig,
-		TLSHandshakeTimeout:   opts.timeout,
-		ResponseHeaderTimeout: opts.timeout,
+		Proxy:                  nil,
+		DisableKeepAlives:      true,
+		TLSClientConfig:        opts.tlsConfig,
+		TLSHandshakeTimeout:    opts.timeout,
+		ResponseHeaderTimeout:  opts.timeout,
 		MaxResponseHeaderBytes: 32 << 10,
 	}
 	defer transport.CloseIdleConnections()

@@ -9,7 +9,7 @@
 'require nadkop.picker as picker';
 
 var api = {};
-[['get', []], ['validate',['config']], ['status', []], ['identity', []], ['save', ['config', 'nodes', 'revision']],
+[['get', []], ['validate',['config', 'mode']], ['status', []], ['identity', []], ['save', ['config', 'nodes', 'revision']],
  ['geodata', ['set', 'query', 'offset', 'limit']], ['updategeo', ['geodata', 'action']], ['update', ['action']], ['probe', ['refs', 'mode', 'url']], ['check_exit', ['refs', 'mode', 'url']], ['test_dns', ['url', 'upstream', 'ipv6']], ['zaprettune', ['action','wan','targets','protocols','revision','job','strategy']], ['import', ['content']], ['addsource', ['content', 'revision', 'options']], ['nodes', []], ['check', []], ['service', ['action']]].forEach(function(m) {
  api[m[0]] = rpc.declare({ object: 'nadkop', method: m[0], params: m[1], expect: { '': {} }, nobatch: m[0] === 'probe' || m[0] === 'check_exit' || m[0] === 'test_dns' || m[0] === 'zaprettune' || m[0] === 'update', reject: true });
 });
@@ -121,6 +121,7 @@ return view.extend({
   var poolFilters = E('div', { 'class': 'nk-picker-filters' });
   var dirty = E('small', { role: 'status', 'aria-live': 'polite' }, ['Saved']), busy = false;
   var validationAttempted=false, editRevision=0;
+  var shadowTimer=null, shadowToken=0, lastShadowing=[];
   var draftDirty = false;
   var draftObserver = new MutationObserver(function() {
    if (!root.isConnected) draftState(false);
@@ -147,6 +148,7 @@ return view.extend({
     button('Discard', function() {
      ui.hideModal();
      if (busy || !draftDirty) return;
+     clearTimeout(shadowTimer); shadowToken++;
      config.rules.forEach(function(rule) {
       var state = ruleView(rule); clearTimeout(state.probeTimer); state.probe = null;
      });
@@ -158,7 +160,29 @@ return view.extend({
    ])]);
   });
   resetButton.disabled = true;
-  function changed() { editRevision++;draftState(true);dirty.textContent = 'Unsaved';shadowingBox.hidden=true;domReplace(shadowingBox,[]);paintActionCompatibility();if(validationAttempted)paintRuleErrors(); }
+  function draftShadowConfig() {
+   return { rules: JSON.parse(JSON.stringify(config.rules || [])), lists: JSON.parse(JSON.stringify(config.lists || [])) };
+  }
+  function scheduleShadowCheck(immediate) {
+   clearTimeout(shadowTimer);
+   var token = ++shadowToken;
+   shadowTimer = setTimeout(function() {
+    if (token !== shadowToken || !root.isConnected) return;
+    if (!Array.isArray(config.rules) || config.rules.length < 2) {
+     lastShadowing = [];
+     renderShadowing([]);
+     return;
+    }
+    var draft = draftShadowConfig();
+    api.validate(draft, 'shadowing').then(function(result) {
+     if (token !== shadowToken || !root.isConnected) return;
+     if (!result || result.error) return;
+     lastShadowing = Array.isArray(result.shadowing) ? result.shadowing : [];
+     renderShadowing(lastShadowing);
+    }).catch(function() {});
+   }, immediate ? 0 : 350);
+  }
+  function changed() { editRevision++;draftState(true);dirty.textContent = 'Unsaved';scheduleShadowCheck(false);paintActionCompatibility();if(validationAttempted)paintRuleErrors(); }
   function confirmDelete(title, apply) {
    ui.showModal(title, [E('p', {}, ['Remove from the configuration?']), E('div', { 'class':'right' }, [
     E('button', { type:'button', 'class':'cbi-button cbi-button-neutral', click:function() { ui.hideModal(); } }, ['Cancel']),
@@ -464,7 +488,8 @@ return view.extend({
     if (!Array.isArray(nodes)) throw new Error('Local nodes must be a JSON array');
     var phase = 'validate';
     return checked(api.validate(clean)).then(function(validation) {
-     renderShadowing(validation && validation.shadowing);
+     lastShadowing = Array.isArray(validation && validation.shadowing) ? validation.shadowing : [];
+     renderShadowing(lastShadowing);
      phase = 'save';
      return checked(api.save(clean,nodes,revision)).then(function(result) {
       if (!result || typeof result.revision !== 'string' || !result.revision) throw new Error('Save not confirmed: missing configuration revision.');
@@ -528,19 +553,32 @@ return view.extend({
    change: submitSource, blur: submitSource,
    keydown: function(ev) { if (ev.key === 'Enter') { ev.preventDefault(); submitSource(); } }
   });
-  function shadowingList(items) {
+  function shadowingList(items, allowActions) {
    if (!Array.isArray(items) || !items.length) return null;
    var hasWarning = items.some(function(f) { return f && f.severity === 'warning'; });
    return E('div', { 'class': 'nk-shadowing', 'data-severity': hasWarning ? 'warning' : 'info' }, [
     E('strong', {}, [hasWarning ? 'Rule shadowing warnings' : 'Redundant rules']),
     E('ul', {}, items.map(function(f) {
      var sev = f && f.severity === 'warning' ? 'warning' : 'info';
-     return E('li', { 'data-severity': sev }, [f && f.message || '']);
+     var children = [E('span', { 'class': 'nk-shadowing-text' }, [f && f.message || ''])];
+     if (allowActions && sev === 'warning' && f && f.safeToMove && Number.isInteger(f.ruleIndex) && Number.isInteger(f.shadowedBy) && f.ruleIndex > f.shadowedBy && config.rules[f.ruleIndex] && config.rules[f.shadowedBy]) {
+      var targetNum = f.shadowedBy + 1;
+      children.push(E('button', {
+       type: 'button',
+       'class': 'cbi-button cbi-button-action nk-action nk-shadowing-fix',
+       click: function() {
+        if (busy) return;
+        moveRule(f.ruleIndex, f.shadowedBy);
+        scheduleShadowCheck(true);
+       }
+      }, ['Move above Rule ' + targetNum]));
+     }
+     return E('li', { 'data-severity': sev, 'class': 'nk-shadowing-item' }, children);
     }))
    ]);
   }
   function renderShadowing(items) {
-   var section = shadowingList(items);
+   var section = shadowingList(items, true);
    if (!section) {
     shadowingBox.hidden = true;
     shadowingBox.removeAttribute('data-severity');
@@ -553,7 +591,7 @@ return view.extend({
   }
   function renderDiagnostics(result) {
    var labels = { ok: 'Done', error: 'Error', warning: 'Warning', skipped: 'Skipped', pending: 'Pending' };
-   var shadowSection = shadowingList(result.shadowing);
+   var shadowSection = shadowingList(result.shadowing, false);
    var children = [E('p', { role: 'status' }, [result.ok ? 'Check passed' + ((result.steps || []).some(function(s) { return s.state === 'warning'; }) ? ' with warnings' : '') : 'Check failed']),
     E('ol', { 'class': 'nk-diagnostic-steps' }, (result.steps || []).map(function(step) {
      var row = E('details', { 'data-step': step.id, 'data-state': step.state }, [
@@ -1024,6 +1062,7 @@ return view.extend({
   }
   var zapretL7Protocols = ['http', 'tls', 'quic', 'wireguard', 'dht', 'discord', 'stun', 'unknown'];
   var zapretL7UDPOnly = { quic: true, wireguard: true, dht: true, discord: true, stun: true };
+  var zapretL7Domainless = { wireguard: true, dht: true, discord: true, stun: true, unknown: true };
   function ruleHasActiveTransport(rule, action) {
    var conditions = ruleMatchers(rule);
    if (!conditions.transport) return false;
@@ -1281,6 +1320,57 @@ return view.extend({
    var previewStatus=E('small',{role:'status'});
    var previewSearchWrap=E('div',{'class':'nk-geo-preview-search'},[previewSearch]);
    previewPane.append(previewHeader,previewMeta,previewSearchWrap,previewStatus,previewBody);
+   function parseSetSelector(id) {
+    var s=String(id||'').toLowerCase(),colon=s.indexOf(':');
+    if(colon<0)return null;
+    var k=s.slice(0,colon),rest=s.slice(colon+1),at=rest.indexOf('@');
+    return {id:s,kind:k,base:at<0?rest:rest.slice(0,at),attr:at<0?'':rest.slice(at+1)};
+   }
+   function setsOverlap(a, b) {
+    var pa=parseSetSelector(a),pb=parseSetSelector(b);
+    if(!pa||!pb)return false;
+    if(pa.id===pb.id)return true;
+    if(pa.base!==pb.base)return false;
+    if(pa.kind==='geosite'&&pb.kind==='geosite')return pa.attr===''||pb.attr==='';
+    if(pa.kind==='mixed'&&pb.kind!=='mixed')return true;
+    if(pb.kind==='mixed'&&pa.kind!=='mixed')return true;
+    return false;
+   }
+   function setOverlapInfo(id) {
+    var currentRuleIdx=config.rules.indexOf(rule);
+    if(Array.isArray(lastShadowing)){
+     for(var si=0;si<lastShadowing.length;si++){
+      var f=lastShadowing[si];
+      if(f&&f.severity==='warning'&&f.ruleIndex===currentRuleIdx&&f.item===id){
+       return {text:'Shadowed by Rule '+(f.shadowedBy+1),cls:'is-warn',title:f.message||('Shadowed by Rule '+(f.shadowedBy+1))};
+      }
+     }
+    }
+    for(var ri=0;ri<config.rules.length;ri++){
+     if(ri===currentRuleIdx)continue;
+     var other=config.rules[ri];
+     if(!other||!ruleMatchers(other).sets)continue;
+     var otherSets=other.sets||[];
+     for(var oj=0;oj<otherSets.length;oj++){
+      if(setsOverlap(otherSets[oj],id)){
+       var label='Overlaps Rule '+(ri+1)+(other.name?' ('+other.name+')':'');
+       return {text:otherSets[oj]===id?'In Rule '+(ri+1):'Overlaps Rule '+(ri+1),cls:'is-warn',title:label+': '+otherSets[oj]};
+      }
+     }
+    }
+    return null;
+   }
+   function geoTraitBadge(item) {
+    if(!item||(item.kind!=='geosite'&&item.kind!=='mixed'))return null;
+    var full=item.fullCount||0,dom=item.domainCount||0,rx=item.regexpCount||0,kw=item.keywordCount||0;
+    var domTotal=full+dom+rx+kw;
+    if(!domTotal)return null;
+    if(full>0&&full===domTotal)return {text:full+(full===1?' exact host':' exact hosts'),cls:'is-warn',title:'Exact hostnames only — subdomains are not included'};
+    if(full>0&&full*100>=domTotal*60)return {text:full+'/'+domTotal+' exact hosts',cls:'is-warn',title:'Mostly exact hostnames (no wildcard subdomains)'};
+    if(rx>0||kw>0)return {text:(rx+kw)+((rx+kw)===1?' pattern':' patterns'),cls:'is-warn',title:'Contains regexp or keyword entries (Xray VPN only)'};
+    if(dom>0&&dom===domTotal)return {text:dom+(dom===1?' wildcard domain':' wildcard domains'),cls:'is-ok',title:'Matches each domain and all its subdomains'};
+    return {text:dom+' wild · '+full+' exact',cls:'',title:dom+' wildcard domain(s) (with subdomains) and '+full+' exact host(s)'};
+   }
    function findItem(id) {
     var list=geoCatalogue&&geoCatalogue.items||[];
     for(var i=0;i<list.length;i++)if(list[i].id===id)return list[i];
@@ -1308,23 +1398,33 @@ return view.extend({
     var item=findItem(previewID),selected=(rule.sets||[]).indexOf(previewID)>=0,blocked=isSetBlocked(item);
     var compatText=item.unsupported?'Unavailable':item.zapret?'Zapret OK':'Xray (VPN) only';
     var compatClass=item.unsupported?'is-error':item.zapret?'is-ok':'is-warn';
+    var titleChildren=[E('strong',{},[geoDisplay(item)]),E('span',{'class':'nk-geo-badge '+compatClass},[compatText])];
+    var trait=geoTraitBadge(item);
+    if(trait)titleChildren.push(E('span',{'class':'nk-geo-badge '+trait.cls,title:trait.title},[trait.text]));
+    var overlap=setOverlapInfo(item.id);
+    if(overlap)titleChildren.push(E('span',{'class':'nk-geo-badge '+overlap.cls,title:overlap.title},[overlap.text]));
     var toggleBtn=E('button',{type:'button','class':'cbi-button '+(selected?'cbi-button-neutral':'cbi-button-action')+' nk-action',
      disabled:blocked&&!selected?'':null,
      title:item.unsupported||(blocked?'Set is only supported by Xray (VPN)':null),
      click:function(){toggleSet(item);}},[selected?'Remove from rule':'Add to rule']);
     domReplace(previewHeader,[
-     E('div',{'class':'nk-geo-preview-title'},[E('strong',{},[geoDisplay(item)]),E('span',{'class':'nk-geo-badge '+compatClass},[compatText])]),
+     E('div',{'class':'nk-geo-preview-title'},titleChildren),
      toggleBtn
     ]);
     previewSearchWrap.hidden=!!item.unsupported;
    }
    function renderPreviewData(data, append) {
     var breakdown=data.breakdown||{};
-    var order=[['domain','domain'],['full','full'],['plain','plain'],['regexp','regexp'],['ipv4','IPv4'],['ipv6','IPv6']];
-    domReplace(previewMeta,order.filter(function(p){return breakdown[p[0]]>0;}).map(function(p){
-     var warn=p[0]==='plain'||p[0]==='regexp';
+    var order=[['domain','wildcard domains'],['full','exact hosts'],['plain','keywords'],['regexp','regexp'],['ipv4','IPv4'],['ipv6','IPv6']];
+    var chips=order.filter(function(p){return breakdown[p[0]]>0;}).map(function(p){
+     var warn=p[0]==='plain'||p[0]==='regexp'||(p[0]==='full'&&(breakdown.full||0)*100>=((breakdown.full||0)+(breakdown.domain||0)+(breakdown.plain||0)+(breakdown.regexp||0))*60);
      return E('span',{'class':'nk-geo-chip'+(warn?' is-warn':'')},[breakdown[p[0]]+' '+p[1]]);
-    }));
+    });
+    var domSum=(breakdown.full||0)+(breakdown.domain||0)+(breakdown.plain||0)+(breakdown.regexp||0);
+    if((breakdown.full||0)>0&&(breakdown.full||0)*100>=domSum*60){
+     chips.push(E('small',{'class':'nk-geo-trait-note'},['Mostly exact hosts: matches only listed hostnames, not arbitrary subdomains.']));
+    }
+    domReplace(previewMeta,chips);
     if(data.unsupported){
      previewSearchWrap.hidden=true;
      previewStatus.textContent=data.unsupported;
@@ -1384,11 +1484,19 @@ return view.extend({
     message.textContent=items.length ? 'Showing '+Math.min(limit,items.length)+' of '+items.length : geoCatalogue && geoCatalogue.message || 'Nothing found';
     domReplace(results,items.slice(0,limit).map(function(item) {
      var selected=(rule.sets||[]).indexOf(item.id)>=0,unsupported=isSetBlocked(item);
-     var toggleBtn=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-geo-result','aria-pressed':String(selected),disabled:unsupported&&!selected?'':null,
+     var trait=geoTraitBadge(item),overlap=setOverlapInfo(item.id);
+     var nameChildren=[E('span',{},[selected?'✓ ':'',geoDisplay(item)])];
+     if(trait||overlap){
+      var badges=[];
+      if(trait)badges.push(E('span',{'class':'nk-geo-badge '+trait.cls,title:trait.title},[trait.text]));
+      if(overlap)badges.push(E('span',{'class':'nk-geo-badge '+overlap.cls,title:overlap.title},[overlap.text]));
+      nameChildren.push(E('span',{'class':'nk-geo-result-meta'},badges));
+     }
+     var toggleBtn=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-geo-result'+(overlap?' is-overlap':''),'aria-pressed':String(selected),disabled:unsupported&&!selected?'':null,
       title:item.unsupported|| (unsupported?'Set is only supported by Xray (VPN)':null),click:function(){
        toggleSet(item);
        if(previewID!==item.id){previewQuery='';previewSearch.value='';loadPreview(item.id,0,false);}
-      }},[E('span',{},[selected?'✓ ':'',geoDisplay(item)]),E('small',{},[item.count + (item.unsupported?' · unavailable':unsupported?' · Xray (VPN) only':'')])]);
+      }},[E('span',{'class':'nk-geo-result-main'},nameChildren),E('small',{},[item.count + (item.unsupported?' · unavailable':unsupported?' · Xray (VPN) only':'')])]);
      var inspectBtn=E('button',{type:'button','class':'cbi-button cbi-button-neutral nk-geo-inspect','aria-label':'Inspect '+item.id,title:'Show contents',
       click:function(){previewQuery='';previewSearch.value='';loadPreview(item.id,0,false);}},[picker.icon('eye')]);
      return E('div',{'class':'nk-geo-row'+(previewID===item.id?' is-previewing':'')},[toggleBtn,inspectBtn]);
@@ -1628,8 +1736,11 @@ return view.extend({
    var selected=rule.zapretL7||[];
    return E('div',{'class':'nk-l7-chips'},zapretL7Protocols.map(function(proto){
     var active=selected.indexOf(proto)>=0;
+    var tip=zapretL7Domainless[proto]
+     ? proto+': domainless raw-IP L7 (inspects unmatched UDP traffic after VPN/block/direct rules when no IP/CIDR is set)'
+     : proto+': domain-bearing L7 (carries Host/SNI)';
     return E('button',{type:'button','class':'cbi-button '+(active?'cbi-button-action is-active':'cbi-button-neutral')+' nk-action nk-l7-chip',
-     'data-l7-proto':proto,'aria-pressed':String(active),
+     'data-l7-proto':proto,'aria-pressed':String(active),title:tip,
      click:function(){
       var cur=(rule.zapretL7||[]).slice(),idx=cur.indexOf(proto);
       if(idx>=0)cur.splice(idx,1);else cur.push(proto);
@@ -1745,9 +1856,9 @@ return view.extend({
      field('Network', select(r.network||'', [['','Any (TCP + UDP)'],['tcp','TCP only'],['udp','UDP only'],['tcp,udp','TCP + UDP']], function(value){
       if(value)r.network=value;else delete r.network;
       changed();paintActionCompatibility();
-     }), 'Optional L4 protocol filter combined with AND against destination matchers (domains/IPs/sets).'),
-     field('Ports', portsEditor(r), 'Optional port or range list (comma/space separated, e.g. 443, 19294-19344, 50000-65535).'),
-     r.action==='zapret' ? field('Zapret L7 protocols', zapretL7Editor(r,i), 'Active only for the Zapret action. Selected protocols emit top-priority nfqws --filter-l7 profiles without hostlist/ipset.') : ''
+     }), 'Optional L4 protocol filter combined with AND against destination matchers (domains/IPs/sets/lists). Also restricts scope of domainless Zapret L7 fallback.'),
+     field('Ports', portsEditor(r), 'Optional port or range list (comma/space separated, e.g. 443, 19294-19344, 50000-65535). Also restricts scope of domainless Zapret L7 fallback.'),
+     r.action==='zapret' ? field('Zapret L7 protocols', zapretL7Editor(r,i), 'Active only for the Zapret action. Selected protocols emit top-priority nfqws --filter-l7 profiles without hostlist/ipset. Enabling domainless L7 (discord, stun, wireguard, dht, unknown) without IP/CIDR automatically inspects unmatched UDP voice/media traffic after all VPN, block, and direct rules (before default "direct"), without breaking VPN or TCP/domain rules. Use Network/Ports to restrict scope; when default action is "block", explicit destination IPs or IP sets/lists are required.') : ''
     ].filter(Boolean)));
 
     return E('section', { 'class': 'cbi-section nk-rule', 'data-rule-index': String(i),
@@ -1963,7 +2074,7 @@ return view.extend({
   poll.add(pollStatus, 5);
   poll.add(pollTune, 2);
   poll.add(pollUpdate, 3);
-  setTimeout(function(){if(root.isConnected){refreshTune();refreshUpdate();}},0);
+  setTimeout(function(){if(root.isConnected){scheduleShadowCheck(true);refreshTune();refreshUpdate();}},0);
   return root;
  }
 });
