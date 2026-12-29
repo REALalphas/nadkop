@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"nadkop/internal/core"
 )
@@ -521,5 +522,66 @@ func TestUpdaterRefreshSkipsNoOpRestartSingleServer(t *testing.T) {
 	}
 	if starts != 0 {
 		t.Fatalf("expected single-server no-op refresh to skip restart, got %d start(s)", starts)
+	}
+}
+
+func TestUpdaterRuleListSchedulingAndRetry(t *testing.T) {
+	b := fixture(t)
+	lists := []core.RuleList{
+		{Name: "auto_default", URL: "https://lists.example/a.txt", Kind: "domains", AutoUpdate: true, IntervalHours: 0},
+		{Name: "auto_2h", URL: "https://lists.example/b.txt", Kind: "ips", AutoUpdate: true, IntervalHours: 2},
+		{Name: "manual", URL: "https://lists.example/c.txt", Kind: "domains", AutoUpdate: false},
+	}
+	cfg := core.Config{Lists: lists}
+	last := map[string]time.Time{}
+	t0 := time.Unix(1_700_000_000, 0)
+
+	due := listsDueForUpdate(lists, last, t0)
+	if len(due) != 2 || due[0].Name != "auto_default" || due[1].Name != "auto_2h" {
+		t.Fatalf("unexpected initially due lists: %+v", due)
+	}
+
+	changed, err := b.updateRuleLists(context.Background(), cfg, due, last, t0, func(_ context.Context, _ core.Config, _ string, l core.RuleList) (bool, error) {
+		if l.Name == "auto_2h" {
+			return false, errors.New("temporary failure")
+		}
+		return true, nil
+	})
+	if err == nil || !changed {
+		t.Fatalf("expected changed=true and error for partial failure, got changed=%v err=%v", changed, err)
+	}
+
+	// 10 minutes later: neither list is due (24h success, 15m failure cooldown).
+	if got := listsDueForUpdate(lists, last, t0.Add(10*time.Minute)); len(got) != 0 {
+		t.Fatalf("expected no due lists at +10m, got %+v", got)
+	}
+	// 15 minutes later: failed list retries, succeeded list waits for 24h.
+	if got := listsDueForUpdate(lists, last, t0.Add(15*time.Minute)); len(got) != 1 || got[0].Name != "auto_2h" {
+		t.Fatalf("expected auto_2h retry at +15m, got %+v", got)
+	}
+	// 24 hours later: both auto lists are due again, manual never is.
+	if got := listsDueForUpdate(lists, last, t0.Add(24*time.Hour)); len(got) != 2 {
+		t.Fatalf("expected 2 due lists at +24h, got %+v", got)
+	}
+}
+
+func TestGeoRPCIncludesListStatusesAndRejectsUnknownAction(t *testing.T) {
+	b := fixture(t)
+	list := core.RuleList{Name: "sites", URL: "https://lists.example/sites.txt", Kind: "domains"}
+	if _, _, err := core.InstallRuleListFile(b.listsRoot(), list, []byte("alpha.example\nbeta.example\n")); err != nil {
+		t.Fatal(err)
+	}
+	cfg := core.Config{Lists: []core.RuleList{list}}
+	raw, _ := json.Marshal(cfg)
+	if err := os.WriteFile(b.config, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	res := b.geoCatalogue()
+	statuses, ok := res["lists"].([]core.RuleListStatus)
+	if !ok || len(statuses) != 1 || !statuses[0].Available || statuses[0].Count != 2 || statuses[0].Name != "sites" {
+		t.Fatalf("unexpected geodata lists status: %+v", res["lists"])
+	}
+	if _, err := b.call(context.Background(), "updategeo", request{Action: "unknown"}); err == nil {
+		t.Fatal("expected unknown updategeo action to fail")
 	}
 }

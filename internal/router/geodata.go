@@ -13,7 +13,8 @@ import (
 
 const geoStatusFile = "geo-update-status.json"
 
-func (b backend) geoRoot() string { return filepath.Join(filepath.Dir(b.config), "geodata") }
+func (b backend) geoRoot() string   { return filepath.Join(filepath.Dir(b.config), "geodata") }
+func (b backend) listsRoot() string { return filepath.Join(filepath.Dir(b.config), "lists") }
 
 func (b backend) geoStatusPath() string { return filepath.Join(b.runtime, geoStatusFile) }
 
@@ -32,7 +33,7 @@ func (b backend) geoCatalogue() map[string]any {
 	if data, err := os.ReadFile(b.config); err == nil {
 		c, _ = core.ReadConfig(bytes.NewReader(data))
 	}
-	result := map[string]any{"items": []core.GeoItem{}, "sources": core.GeoURLs(c)}
+	result := map[string]any{"items": []core.GeoItem{}, "sources": core.GeoURLs(c), "lists": core.RuleListStatuses(c.Lists, b.listsRoot())}
 	if s, err := core.ReadActionStatus(b.geoStatusPath()); err == nil {
 		result["lastUpdate"] = map[string]any{
 			"state":     s.State,
@@ -87,7 +88,6 @@ func (b backend) updateGeo(ctx context.Context, settings *core.GeoSettings) (any
 	}
 	return b.geoCatalogue(), nil
 }
-
 func configUsesSets(c core.Config) bool {
 	for _, r := range c.Active().Rules {
 		if len(r.Sets) > 0 {
@@ -154,4 +154,27 @@ func (b backend) updateGeoScheduledWith(
 	}
 	publish()
 	return err
+}
+
+func (b backend) updateLists(ctx context.Context) (any, error) {
+	unlock, err := b.lock()
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	data, _, _, err := b.read()
+	if err != nil {
+		return nil, err
+	}
+	c, err := core.ReadConfig(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if len(c.Lists) == 0 {
+		return b.geoCatalogue(), nil
+	}
+	if _, err = core.UpdateRuleLists(ctx, c, b.listsRoot()); err != nil {
+		return nil, err
+	}
+	return b.geoCatalogue(), nil
 }

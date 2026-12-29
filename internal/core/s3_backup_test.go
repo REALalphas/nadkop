@@ -206,7 +206,7 @@ func s3Manifest(t *testing.T, root string) []string {
 		t.Fatal("unexpected conffiles")
 	}
 	keep := strings.Fields(string(s3Read(t, filepath.Join(repo, "openwrt", "nadkop", "files", "nadkop.keep"))))
-	if !reflect.DeepEqual(keep, []string{"/etc/nadkop/geodata/", "/etc/nadkop/.save-state.json"}) {
+	if !reflect.DeepEqual(keep, []string{"/etc/nadkop/geodata/", "/etc/nadkop/.save-state.json", "/etc/nadkop/lists/"}) {
 		t.Fatal("unexpected keep manifest")
 	}
 	entries := []string{}

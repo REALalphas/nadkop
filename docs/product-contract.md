@@ -106,6 +106,26 @@ Sets expand from the loaded geodatabase pair. An unsupported set, a missing
 database, or regexp/keyword for Zapret blocks applying. Pair updates check
 the sets in use before atomic publication; the previous generation is kept.
 
+Reusable remote plain-text lists (`lists`, referenced via `rule.lists` alongside
+`domains`, `ips`, and `sets`) support up to 16 lists, 2 MiB per file, and 50,000
+entries per list. List names must be unique slugs (`namePattern`, max 64 bytes),
+`kind` is `domains` or `ips`, and `intervalHours` is `0` (default 24h) or
+`1–168`. Downloads require HTTPS without userinfo or fragment, allow at most 5
+HTTPS redirects, and reject loopback, private, link-local, unspecified,
+multicast, CGNAT, documentation/reserved, and FakeDNS target IPs at fetch time
+by checking all resolved addresses and dialing the validated IP directly. The
+parser strips a UTF-8 BOM, rejects NUL/non-UTF-8 content, ignores empty lines and
+`#`/`//` comments, normalizes IP/CIDR entries, and normalizes domain entries
+(including `domain:` and `full:` prefixes) strictly to `domain:`/`full:` tokens
+so domain lists remain compatible with Zapret hostlists. Validated lists are
+atomically written to `/etc/nadkop/lists/<name>.txt` (`0600`) after checking
+active rules, preserving the previous valid file on failure. Missing or unknown
+referenced lists block apply. Auto-updating lists trigger the `updater` procd
+instance via `runtime.json`'s `ruleListsAutoUpdate`. List statuses are returned
+under `lists` in the existing `geodata` RPC response, and manual list updates
+use `updategeo` with `action: "lists"` so the top-level RPC method list and ACL
+remain unchanged.
+
 ## LAN and DNS
 
 Sample settings (on top of sources/rules/default):
@@ -121,6 +141,7 @@ Sample settings (on top of sources/rules/default):
     "dnsUpstreamURL": "",
     "ipv6": true,
     "killSwitch": true,
+    "blockEncryptedDNS": false,
     "bypass": []
   },
   "updateIntervalHours": 6
@@ -176,6 +197,20 @@ Clients with their own DoH/DoT get no FakeDNS from Nadkop. Their HTTP/TLS/QUIC
 may match by sniffing, other connections by IP; a hidden
 encrypted name without local DNS cannot be recovered. This is a mechanism boundary
 that tests must not present as traffic-decryption support.
+
+`transparent.blockEncryptedDNS` is an opt-in toggle (`false` by default; never
+forced under `killSwitch`). When explicitly enabled together with transparent
+routing, Xray blocks well-known public DoH resolver domains (`dns.google`,
+`cloudflare-dns.com`, `mozilla.cloudflare-dns.com`, `dns.quad9.net`,
+`doh.opendns.com`, `dns.adguard-dns.com`, `dns.nextdns.io`, `doh.sb`) ahead of
+user rules, and blocks literal public resolver IPs (`8.8.8.8`, `8.8.4.4`,
+`1.1.1.1`, `1.0.0.1`, `9.9.9.9`, `149.112.112.112`, `208.67.222.222`,
+`208.67.220.220`, plus their IPv6 equivalents when `ipv6` is `true`) after user
+rules. Normal port-53 DNS stays unaffected (`__nadkop:dns-in` and
+`__nadkop:dns-upstream` remain highest priority), `transparent.bypass` and
+`default: "direct"` continue to apply, and `domainStrategy` is not forced to
+`IPOnDemand`. Enabling this option may break clients configured with strict
+Secure DNS without fallback to plain DNS.
 
 Xray's internal DNS (`__nadkop:dns-upstream`) always uses `direct` to
 `dnsUpstreamURL` (when set) or `dnsUpstream`

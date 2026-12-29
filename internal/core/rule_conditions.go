@@ -6,6 +6,7 @@ type RuleConditions struct {
 	Domains   bool  `json:"domains"`
 	IPs       bool  `json:"ips"`
 	Sets      bool  `json:"sets"`
+	Lists     bool  `json:"lists,omitempty"`
 	Transport *bool `json:"transport,omitempty"`
 }
 
@@ -23,6 +24,9 @@ func (r Rule) Active() Rule {
 		}
 		if !r.Conditions.Sets {
 			r.Sets = nil
+		}
+		if !r.Conditions.Lists {
+			r.Lists = nil
 		}
 		if !r.Conditions.TransportEnabled() {
 			r.Network = ""

@@ -30,9 +30,14 @@ func (a Artifacts) Files() map[string][]byte {
 }
 
 func Compile(c Config, nodes []Node) (Artifacts, error) {
-	return CompileWithGeo(c, nodes, GeoDataPath)
+	return CompileWithAssets(c, nodes, GeoDataPath, ListsDataPath)
 }
+
 func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
+	return CompileWithAssets(c, nodes, geoPath, defaultListsPathForGeo(geoPath))
+}
+
+func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artifacts, error) {
 	c = c.Active()
 	if c.Default == "" {
 		c.Default = "direct"
@@ -200,9 +205,9 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 	var l7Profiles, l4Profiles [][]string
 	profilePorts := map[string][]string{}
 	entries := make([]compiledEntry, 0, len(c.Rules))
-
+	expandList := compileListExpander(c.Lists, listsPath, c.Rules)
 	for ruleIndex, r := range c.Rules {
-		domains, ips, err := ruleMatchesWith(r, expand)
+		domains, ips, err := ruleMatchesWithLists(r, expand, expandList)
 		if err != nil {
 			return Artifacts{}, err
 		}
@@ -295,10 +300,10 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 				if emitted == 0 {
 					return Artifacts{}, fmt.Errorf("Rule %s: selected Zapret L7 protocols do not match network %q", r.Name, r.Network)
 				}
-				if len(domains) == 0 && len(ips) == 0 && network == "" {
+				if len(domains) == 0 && len(ips) == 0 && len(r.Lists) == 0 && network == "" {
 					network = deriveNetworkFromZapretL7(r.ZapretL7)
 				}
-			} else if len(domains) == 0 && len(ips) == 0 {
+			} else if len(domains) == 0 && len(ips) == 0 && len(r.Lists) == 0 {
 				if allowUDP {
 					prof := []string{"--filter-udp=" + portList}
 					prof = append(prof, udpDesyncArgs...)
@@ -316,7 +321,7 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 		if key == "outboundTag" && !tags[target] {
 			return Artifacts{}, fmt.Errorf("unknown node %q", target)
 		}
-		pureL4 := len(domains) == 0 && len(ips) == 0 && (network != "" || port != "")
+		pureL4 := len(domains) == 0 && len(ips) == 0 && len(r.Lists) == 0 && (network != "" || port != "")
 		if len(domains) == 0 && len(ips) == 0 && !pureL4 {
 			continue
 		}
@@ -462,7 +467,7 @@ func CompileWithGeo(c Config, nodes []Node, geoPath string) (Artifacts, error) {
 	hasLegacyZapret := len(hosts)+len(zapretIPs) > 0
 	zapret := profileCount > 0
 	nft, input := networkNFTWithPlan(c, zapretNFTPlan{enabled: zapret, hasLegacy: hasLegacyZapret, profilePorts: profilePorts})
-	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, HasIPRules: hasIPRules, IPOnDemandRisk: ipOnDemandRisk, AutoUpdate: c.Updates.Auto, UpdateCheckHours: c.Updates.IntervalHours, GeoAutoUpdate: c.Geodata.AutoUpdate, GeoUpdateHours: c.Geodata.IntervalHours})
+	runtime, err := json.Marshal(RuntimeSettings{Transparent: c.Transparent, SOCKSPort: c.SOCKSPort, Health: len(monitor.Groups) > 0, Zapret: zapret, WANInterface: c.WANInterface, UpdateIntervalHours: c.UpdateIntervalHours, HasIPRules: hasIPRules, IPOnDemandRisk: ipOnDemandRisk, AutoUpdate: c.Updates.Auto, UpdateCheckHours: c.Updates.IntervalHours, GeoAutoUpdate: c.Geodata.AutoUpdate, GeoUpdateHours: c.Geodata.IntervalHours, RuleListsAutoUpdate: HasAutoUpdateRuleLists(c)})
 	if err != nil {
 		return Artifacts{}, err
 	}
