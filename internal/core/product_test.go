@@ -581,6 +581,334 @@ func TestProductOutboundMarksPreserveOptionsAndRejectConflicts(t *testing.T) {
 	}
 }
 
+func TestProductOutboundMarksXHTTPDownloadSettingsWithoutSockopt(t *testing.T) {
+	type sockoptView struct {
+		Mark           uint32 `json:"mark"`
+		DomainStrategy string `json:"domainStrategy"`
+		DialerProxy    string `json:"dialerProxy"`
+	}
+	type downloadView struct {
+		Address       string      `json:"address"`
+		Port          int         `json:"port"`
+		Sockopt       sockoptView `json:"sockopt"`
+		XHTTPSettings struct {
+			Extra struct {
+				DownloadSettings struct {
+					Address string      `json:"address"`
+					Port    int         `json:"port"`
+					Sockopt sockoptView `json:"sockopt"`
+				} `json:"downloadSettings"`
+			} `json:"extra"`
+		} `json:"xhttpSettings"`
+	}
+	type streamView struct {
+		Sockopt       sockoptView `json:"sockopt"`
+		XHTTPSettings struct {
+			DownloadSettings downloadView `json:"downloadSettings"`
+			Extra            struct {
+				DownloadSettings downloadView `json:"downloadSettings"`
+			} `json:"extra"`
+		} `json:"xhttpSettings"`
+	}
+
+	assertSingleSockoptKey := func(t *testing.T, m map[string]any, wantKey string) map[string]any {
+		t.Helper()
+		var keys []string
+		for k := range m {
+			if strings.EqualFold(k, "sockopt") {
+				keys = append(keys, k)
+			}
+		}
+		if len(keys) != 1 || keys[0] != wantKey {
+			t.Fatalf("expected single sockopt key %q, got %v in %v", wantKey, keys, m)
+		}
+		so, ok := m[wantKey].(map[string]any)
+		if !ok {
+			t.Fatalf("expected %q to be object, got %T", wantKey, m[wantKey])
+		}
+		return so
+	}
+
+	for _, tc := range []struct {
+		name               string
+		stream             string
+		mark               uint32
+		wantTopMark        uint32
+		wantDLMark         uint32
+		wantInnerDLMark    uint32
+		wantDirectXHTTP    bool
+		wantDomainStrategy string
+		wantDialerProxy    string
+		wantCount          int
+		wantDLKey          string
+		wantDLSockoptKey   string
+		wantTopSockoptKey  string
+	}{
+		{
+			name:              "missing-sockopt",
+			stream:            `{"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{"address":"example.test","port":443,"network":"xhttp"}}}}`,
+			mark:              BypassZapretMark,
+			wantTopMark:       BypassZapretMark,
+			wantDLMark:        BypassZapretMark,
+			wantCount:         2,
+			wantDLKey:         "downloadSettings",
+			wantDLSockoptKey:  "sockopt",
+			wantTopSockoptKey: "sockopt",
+		},
+		{
+			name:              "null-sockopt",
+			stream:            `{"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{"address":"example.test","port":443,"sockopt":null}}}}`,
+			mark:              BypassZapretMark,
+			wantTopMark:       BypassZapretMark,
+			wantDLMark:        BypassZapretMark,
+			wantCount:         2,
+			wantDLKey:         "downloadSettings",
+			wantDLSockoptKey:  "sockopt",
+			wantTopSockoptKey: "sockopt",
+		},
+		{
+			name:              "nested-downloadSettings",
+			stream:            `{"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{"address":"example.test","port":443,"xhttpSettings":{"extra":{"downloadSettings":{"address":"dl.example.test","port":443}}}}}}}`,
+			mark:              BypassZapretMark,
+			wantTopMark:       BypassZapretMark,
+			wantDLMark:        BypassZapretMark,
+			wantInnerDLMark:   BypassZapretMark,
+			wantCount:         3,
+			wantDLKey:         "downloadSettings",
+			wantDLSockoptKey:  "sockopt",
+			wantTopSockoptKey: "sockopt",
+		},
+		{
+			name:               "existing-sockopt-fields",
+			stream:             `{"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{"address":"example.test","port":443,"sockopt":{"domainStrategy":"UseIP","dialerProxy":"hop"}}}}}`,
+			mark:               BypassZapretMark,
+			wantTopMark:        BypassZapretMark,
+			wantDLMark:         BypassZapretMark,
+			wantDomainStrategy: "UseIP",
+			wantDialerProxy:    "hop",
+			wantCount:          2,
+			wantDLKey:          "downloadSettings",
+			wantDLSockoptKey:   "sockopt",
+			wantTopSockoptKey:  "sockopt",
+		},
+		{
+			name:               "existing-sockopt-with-mark",
+			stream:             `{"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{"address":"example.test","port":443,"sockopt":{"domainStrategy":"UseIP","dialerProxy":"hop","mark":7}}}}}`,
+			mark:               BypassZapretMark,
+			wantTopMark:        BypassZapretMark,
+			wantDLMark:         BypassZapretMark | 7,
+			wantDomainStrategy: "UseIP",
+			wantDialerProxy:    "hop",
+			wantDLKey:          "downloadSettings",
+			wantDLSockoptKey:   "sockopt",
+			wantTopSockoptKey:  "sockopt",
+		},
+		{
+			name:              "xhttpSettings-downloadSettings-without-extra",
+			stream:            `{"network":"xhttp","xhttpSettings":{"downloadSettings":{"address":"example.test","port":443,"network":"xhttp"}}}`,
+			mark:              BypassZapretMark,
+			wantTopMark:       BypassZapretMark,
+			wantDLMark:        BypassZapretMark,
+			wantDirectXHTTP:   true,
+			wantCount:         2,
+			wantDLKey:         "downloadSettings",
+			wantDLSockoptKey:  "sockopt",
+			wantTopSockoptKey: "sockopt",
+		},
+		{
+			name:              "zero-mark-missing-sockopt",
+			stream:            `{"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{"address":"example.test","port":443,"network":"xhttp"}}}}`,
+			mark:              0,
+			wantTopMark:       0,
+			wantDLMark:        0,
+			wantCount:         2,
+			wantDLKey:         "downloadSettings",
+			wantDLSockoptKey:  "sockopt",
+			wantTopSockoptKey: "sockopt",
+		},
+		{
+			name:               "zero-mark-existing-sockopt",
+			stream:             `{"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{"address":"example.test","port":443,"sockopt":{"domainStrategy":"UseIP"}}}}}`,
+			mark:               0,
+			wantTopMark:        0,
+			wantDLMark:         0,
+			wantDomainStrategy: "UseIP",
+			wantCount:          2,
+			wantDLKey:          "downloadSettings",
+			wantDLSockoptKey:   "sockopt",
+			wantTopSockoptKey:  "sockopt",
+		},
+		{
+			name:              "capitalized-DownloadSettings-without-sockopt",
+			stream:            `{"network":"xhttp","xhttpSettings":{"extra":{"DownloadSettings":{"address":"example.test","port":443,"network":"xhttp"}}}}`,
+			mark:              BypassZapretMark,
+			wantTopMark:       BypassZapretMark,
+			wantDLMark:        BypassZapretMark,
+			wantCount:         2,
+			wantDLKey:         "DownloadSettings",
+			wantDLSockoptKey:  "sockopt",
+			wantTopSockoptKey: "sockopt",
+		},
+		{
+			name:               "capitalized-Sockopt-no-duplicate",
+			stream:             `{"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{"address":"example.test","port":443,"Sockopt":{"domainStrategy":"UseIP"}}}}}`,
+			mark:               BypassZapretMark,
+			wantTopMark:        BypassZapretMark,
+			wantDLMark:         BypassZapretMark,
+			wantDomainStrategy: "UseIP",
+			wantCount:          2,
+			wantDLKey:          "downloadSettings",
+			wantDLSockoptKey:   "Sockopt",
+			wantTopSockoptKey:  "sockopt",
+		},
+		{
+			name:              "capitalized-Sockopt-null-no-duplicate",
+			stream:            `{"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{"address":"example.test","port":443,"Sockopt":null}}}}`,
+			mark:              BypassZapretMark,
+			wantTopMark:       BypassZapretMark,
+			wantDLMark:        BypassZapretMark,
+			wantCount:         2,
+			wantDLKey:         "downloadSettings",
+			wantDLSockoptKey:  "Sockopt",
+			wantTopSockoptKey: "sockopt",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := []byte(tc.stream)
+			n := Node{StreamSettings: json.RawMessage(append([]byte(nil), original...))}
+			got, err := markOutbound(n, tc.mark)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(n.StreamSettings, original) {
+				t.Fatal("input mutated")
+			}
+			if tc.wantCount > 0 && bytes.Count(got.StreamSettings, []byte(fmt.Sprintf(`"mark":%d`, tc.mark))) != tc.wantCount {
+				t.Fatalf("expected %d marks of %d, got %s", tc.wantCount, tc.mark, string(got.StreamSettings))
+			}
+
+			var raw map[string]any
+			if err := json.Unmarshal(got.StreamSettings, &raw); err != nil {
+				t.Fatal(err)
+			}
+			assertSingleSockoptKey(t, raw, tc.wantTopSockoptKey)
+			rawXHTTP := raw["xhttpSettings"].(map[string]any)
+			var rawDL map[string]any
+			if tc.wantDirectXHTTP {
+				rawDL = rawXHTTP[tc.wantDLKey].(map[string]any)
+			} else {
+				rawDL = rawXHTTP["extra"].(map[string]any)[tc.wantDLKey].(map[string]any)
+			}
+			rawDLSO := assertSingleSockoptKey(t, rawDL, tc.wantDLSockoptKey)
+			if rawMark, ok := rawDLSO["mark"].(float64); !ok || uint32(rawMark) != tc.wantDLMark {
+				t.Fatalf("raw %s.mark = %v, want %d", tc.wantDLSockoptKey, rawDLSO["mark"], tc.wantDLMark)
+			}
+
+			var decoded streamView
+			if err := json.Unmarshal(got.StreamSettings, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			dl := decoded.XHTTPSettings.Extra.DownloadSettings
+			if tc.wantDirectXHTTP {
+				dl = decoded.XHTTPSettings.DownloadSettings
+			}
+			if dl.Address != "example.test" || dl.Port != 443 {
+				t.Fatalf("downloadSettings options lost: %+v", dl)
+			}
+			if decoded.Sockopt.Mark != tc.wantTopMark || dl.Sockopt.Mark != tc.wantDLMark {
+				t.Fatalf("unexpected marks: top=%d (want %d) download=%d (want %d)", decoded.Sockopt.Mark, tc.wantTopMark, dl.Sockopt.Mark, tc.wantDLMark)
+			}
+			if tc.wantDomainStrategy != "" && dl.Sockopt.DomainStrategy != tc.wantDomainStrategy {
+				t.Fatalf("domainStrategy = %q, want %q", dl.Sockopt.DomainStrategy, tc.wantDomainStrategy)
+			}
+			if tc.wantDialerProxy != "" && dl.Sockopt.DialerProxy != tc.wantDialerProxy {
+				t.Fatalf("dialerProxy = %q, want %q", dl.Sockopt.DialerProxy, tc.wantDialerProxy)
+			}
+			if tc.wantInnerDLMark != 0 {
+				inner := dl.XHTTPSettings.Extra.DownloadSettings
+				if inner.Address != "dl.example.test" || inner.Port != 443 || inner.Sockopt.Mark != tc.wantInnerDLMark {
+					t.Fatalf("unexpected inner downloadSettings: %+v", inner)
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name   string
+		stream string
+		mark   uint32
+	}{
+		{
+			name:   "zero-mark-conflict-in-downloadSettings",
+			stream: `{"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{"address":"example.test","port":443,"sockopt":{"mark":268435456}}}}}`,
+			mark:   0,
+		},
+		{
+			name:   "capitalized-Sockopt-conflict-in-downloadSettings",
+			stream: `{"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{"address":"example.test","port":443,"Sockopt":{"mark":268435456}}}}}`,
+			mark:   BypassZapretMark,
+		},
+		{
+			name:   "capitalized-Sockopt-conflict-top-level",
+			stream: `{"network":"xhttp","Sockopt":{"mark":268435456}}`,
+			mark:   BypassZapretMark,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := []byte(tc.stream)
+			n := Node{StreamSettings: json.RawMessage(append([]byte(nil), original...))}
+			if _, err := markOutbound(n, tc.mark); err == nil {
+				t.Fatalf("expected mark conflict error for %s", tc.stream)
+			}
+			if !bytes.Equal(n.StreamSettings, original) {
+				t.Fatal("input mutated")
+			}
+		})
+	}
+
+	c := productConfig(t, map[string]any{
+		"wanInterface": "eth0",
+		"zapretArgs":   []string{"--filter-tcp=443", "--dpi-desync=fake"},
+		"rules": []Rule{
+			{Domains: []string{"dpi.test"}, Action: "zapret"},
+			{Domains: []string{"proxy.test"}, Action: "proxy", Node: "xhttp-node"},
+		},
+	})
+	node := Node{
+		Tag:            "xhttp-node",
+		Protocol:       "vless",
+		Settings:       json.RawMessage(`{"vnext":[{"address":"example.test","port":443,"users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]}`),
+		StreamSettings: json.RawMessage(`{"network":"xhttp","xhttpSettings":{"extra":{"downloadSettings":{"address":"example.test","port":443,"network":"xhttp"}}}}`),
+	}
+	a, err := Compile(c, []Node{node})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var x struct {
+		Outbounds []Node `json:"outbounds"`
+	}
+	if err := json.Unmarshal(a.Xray, &x); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ob := range x.Outbounds {
+		if ob.Tag != "xhttp-node" {
+			continue
+		}
+		found = true
+		var stream streamView
+		if err := json.Unmarshal(ob.StreamSettings, &stream); err != nil {
+			t.Fatal(err)
+		}
+		if stream.Sockopt.Mark != BypassZapretMark || stream.XHTTPSettings.Extra.DownloadSettings.Sockopt.Mark != BypassZapretMark {
+			t.Fatalf("compiled XHTTP outbound missing BypassZapretMark: %s", string(ob.StreamSettings))
+		}
+	}
+	if !found {
+		t.Fatal("compiled xhttp-node outbound not found")
+	}
+}
+
 func TestProductHeaderAndURLBoundary(t *testing.T) {
 	for _, headers := range []map[string]string{{"Bad Name": "x"}, {"User-Agent": "bad\r\nInjected:1"}, {"Host": "other.test"}, {"Authorization": "bad\x00secret"}, {"Content-Length": "1"}, {"x": "bad\x7f"}} {
 		raw, _ := json.Marshal(map[string]any{"sources": []Source{{Name: "p", URL: "https://example.test/sub", Headers: headers}}})
