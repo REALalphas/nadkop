@@ -276,8 +276,11 @@ func ReadConfig(r io.Reader) (Config, error) {
 					return c, ruleError(i, "zapretL7", "Selected L7 protocols do not match network \"%s\".", r.Network)
 				}
 			}
-			if r.Node != "" || r.NodeRef != "" || len(r.NodeRefs) > 0 || r.Selection != nil {
-				return c, ruleError(i, "action", "Selected servers are only used with the \"VPN\" action.")
+			// Dormant server bindings are intentionally preserved on non-proxy rules
+			// so toggling actions keeps the selection, but stored IDs must stay valid
+			// because SyncServers/CheckServerPrune retain every stored reference.
+			if err := validateRuleServerRefs(stored.NodeRef, stored.NodeRefs); err != nil {
+				return c, ruleError(i, "action", "%s", err.Error())
 			}
 		case "proxy":
 			selectors := 0
@@ -293,18 +296,8 @@ func ReadConfig(r io.Reader) (Config, error) {
 			if selectors != 1 {
 				return c, ruleError(i, "action", "For the \"VPN\" action, select a connection with the \"Select server\" button.")
 			}
-			if len(r.NodeRefs) > 16 {
-				return c, ruleError(i, "action", "A single rule can contain at most 16 servers.")
-			}
-			seenRefs := map[string]bool{}
-			for _, ref := range append(append([]string{}, r.NodeRefs...), r.NodeRef) {
-				if ref == "" {
-					continue
-				}
-				if !serverRefPattern.MatchString(ref) || seenRefs[ref] {
-					return c, ruleError(i, "action", "Server list contains an invalid or duplicate reference. Select servers again.")
-				}
-				seenRefs[ref] = true
+			if err := validateRuleServerRefs(r.NodeRef, r.NodeRefs); err != nil {
+				return c, ruleError(i, "action", "%s", err.Error())
 			}
 			if len(r.NodeRefs) == 1 {
 				r.NodeRef, r.NodeRefs = r.NodeRefs[0], nil
@@ -322,9 +315,8 @@ func ReadConfig(r io.Reader) (Config, error) {
 				}
 				switch r.Selection.Mode {
 				case "priority", "ping":
-					if r.Selection.URL != "" {
-						return c, ruleError(i, "selection", "A custom URL can only be used in \"URL test\" mode.")
-					}
+					// Dormant selection.url is intentionally preserved across mode switches
+					// and stripped by Rule.Active(); only "url" mode validates and uses it.
 				case "url":
 					if r.Selection.URL == "" {
 						r.Selection.URL = DefaultProbeURL
@@ -336,8 +328,6 @@ func ReadConfig(r io.Reader) (Config, error) {
 				default:
 					return c, ruleError(i, "selection", "Select a server probing method.")
 				}
-			} else {
-				r.Selection = nil
 			}
 
 		default:
@@ -720,6 +710,25 @@ func normalizeDomain(raw string) (string, bool) {
 		return original, false
 	}
 	return domain, true
+}
+
+func validateRuleServerRefs(nodeRef string, nodeRefs []string) error {
+	if len(nodeRefs) > 16 {
+		return errors.New("A single rule can contain at most 16 servers.")
+	}
+	seenRefs := map[string]bool{}
+	for _, ref := range nodeRefs {
+		if !serverRefPattern.MatchString(ref) || seenRefs[ref] {
+			return errors.New("Server list contains an invalid or duplicate reference. Select servers again.")
+		}
+		seenRefs[ref] = true
+	}
+	if nodeRef != "" {
+		if !serverRefPattern.MatchString(nodeRef) || seenRefs[nodeRef] {
+			return errors.New("Server list contains an invalid or duplicate reference. Select servers again.")
+		}
+	}
+	return nil
 }
 
 func validDomain(s string) bool {
