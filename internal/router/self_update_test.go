@@ -6,8 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,3 +128,123 @@ func TestRuntimeDiagnosticsAutoUpdate(t *testing.T) {
 		t.Fatalf("expected error runtime-self-update check when updater stopped, got %+v", checks)
 	}
 }
+
+func TestSelfUpdateZombieWorkerDoesNotStickOrBlock(t *testing.T) {
+	dir := t.TempDir()
+	b := backend{
+		config:  filepath.Join(dir, "config.json"),
+		nodes:   filepath.Join(dir, "nodes.json"),
+		runtime: filepath.Join(dir, "run"),
+	}
+
+	cmd := exec.Command("/bin/sh", "-c", "read _")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	reaped := false
+	defer func() {
+		_ = stdin.Close()
+		if !reaped {
+			_ = cmd.Wait()
+		}
+	}()
+
+	tick := core.ProcessStart(pid)
+	if tick == "" {
+		t.Fatalf("expected live start tick for child %d", pid)
+	}
+	if !selfUpdateProcessAlive(pid, tick) {
+		t.Fatalf("expected live child %d to be reported alive", pid)
+	}
+
+	// Transition child to zombie state Z without reaping it yet.
+	_ = stdin.Close()
+	statPath := fmt.Sprintf("/proc/%d/stat", pid)
+	deadline := time.Now().Add(5 * time.Second)
+	isZombie := false
+	for time.Now().Before(deadline) {
+		data, err := os.ReadFile(statPath)
+		if err == nil {
+			if end := bytes.LastIndexByte(data, ')'); end >= 0 {
+				fields := strings.Fields(string(data[end+1:]))
+				if len(fields) >= 20 && fields[0] == "Z" {
+					isZombie = true
+					break
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !isZombie {
+		t.Fatalf("child process %d did not reach zombie state Z", pid)
+	}
+
+	if selfUpdateProcessAlive(pid, tick) {
+		t.Fatalf("expected zombie worker %d not to be reported alive", pid)
+	}
+
+	// Active state pointing at the zombie worker must transition to failed even within startup window.
+	stuck := selfUpdateState{
+		State:      "installing",
+		Message:    "Installing release…",
+		StartedAt:  time.Now().Unix(),
+		WorkerPID:  pid,
+		WorkerTick: tick,
+	}
+	if err := b.writeSelfUpdateState(stuck); err != nil {
+		t.Fatal(err)
+	}
+	st := b.selfUpdateStatus(context.Background())
+	if st.State != "failed" || st.WorkerPID != 0 || st.WorkerTick != "" {
+		t.Fatalf("expected failed state for zombie worker, got %+v", st)
+	}
+	if persisted := b.readSelfUpdateState(); persisted.State != "failed" {
+		t.Fatalf("expected persisted failed state after zombie cleanup, got %+v", persisted)
+	}
+
+	// Starting a new update while state still references the zombie must not be blocked.
+	if err := b.writeSelfUpdateState(stuck); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	_, err = b.startSelfUpdateWorker(context.Background())
+	if err == nil || strings.Contains(err.Error(), "already in progress") {
+		t.Fatalf("expected startSelfUpdateWorker to bypass zombie worker, got err=%v", err)
+	}
+
+	reaped = true
+	_ = cmd.Wait()
+}
+
+func TestStartAndReapReapsExitedChild(t *testing.T) {
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devNull.Close()
+
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	cmd.Stdin = devNull
+	cmd.Stdout = devNull
+	cmd.Stderr = devNull
+	if err := startAndReap(cmd); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	procPath := fmt.Sprintf("/proc/%d", pid)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(procPath); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	data, _ := os.ReadFile(procPath + "/stat")
+	t.Fatalf("child process %d was not reaped (stat: %s)", pid, strings.TrimSpace(string(data)))
+}
+

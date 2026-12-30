@@ -438,7 +438,7 @@ func (b backend) startSelfUpdateWorker(ctx context.Context) (selfUpdateState, er
 	cmd.Stdout = devNull
 	cmd.Stderr = devNull
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
+	if err := startAndReap(cmd); err != nil {
 		s.State = "failed"
 		s.Error = "Cannot start update worker"
 		s.Message = s.Error
@@ -446,8 +446,15 @@ func (b backend) startSelfUpdateWorker(ctx context.Context) (selfUpdateState, er
 		_ = b.writeSelfUpdateState(s)
 		return selfUpdateState{}, errors.New(s.Error)
 	}
-	_ = cmd.Process.Release()
 	return s.public(), nil
+}
+
+func startAndReap(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // RunSelfUpdate performs a full check, download, SHA256 verification, and

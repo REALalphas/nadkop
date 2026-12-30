@@ -37,12 +37,17 @@ func ProcessStart(pid int) string {
 	if err != nil {
 		return ""
 	}
-	end := strings.LastIndexByte(string(data), ')')
+	return parseProcessStart(data)
+}
+
+func parseProcessStart(data []byte) string {
+	end := bytes.LastIndexByte(data, ')')
 	if end < 0 {
 		return ""
 	}
 	fields := strings.Fields(string(data[end+1:]))
-	if len(fields) < 20 {
+	// Reject zombie processes (state == 'Z') so dead unreaped children are not reported alive.
+	if len(fields) < 20 || fields[0] == "Z" {
 		return ""
 	}
 	if _, err := strconv.ParseUint(fields[19], 10, 64); err != nil {
