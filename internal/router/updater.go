@@ -25,7 +25,7 @@ func Updater(ctx context.Context) error {
 	b := backend{configPath, nodesPath, runPath}
 	started := time.Now()
 	last := started
-	lastListAttempt := map[string]time.Time{}
+	lastListAttempt := b.initialListAttempts()
 	lastAutoCheck := time.Unix(b.readSelfUpdateState().LastCheckAt, 0)
 	lastGeoUpdate := b.lastGeoUpdateTime()
 	ticker := time.NewTicker(time.Minute)
@@ -60,19 +60,21 @@ func Updater(ctx context.Context) error {
 				}
 				cancel()
 			}
-			if due := listsDueForUpdate(c.Lists, lastListAttempt, now); len(due) > 0 {
-				listCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-				changed, err := b.updateRuleLists(listCtx, c, due, lastListAttempt, now, core.UpdateRuleList)
-				cancel()
-				if err != nil {
-					fmt.Fprintln(os.Stderr, "nadkop: automatic rule list update failed:", err)
-				}
-				if changed {
-					refreshCtx, refreshCancel := context.WithTimeout(ctx, 90*time.Second)
-					err = b.updateOnce(refreshCtx, b.refresh)
-					refreshCancel()
+			if now.Sub(started) >= 5*time.Minute {
+				if due := listsDueForUpdate(c.Lists, lastListAttempt, now); len(due) > 0 {
+					listCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+					changed, err := b.updateRuleLists(listCtx, c, due, lastListAttempt, now, core.UpdateRuleList)
+					cancel()
 					if err != nil {
-						fmt.Fprintln(os.Stderr, "nadkop: automatic refresh after rule list update failed; inspect service status and configuration diagnostics")
+						fmt.Fprintln(os.Stderr, "nadkop: automatic rule list update failed:", err)
+					}
+					if changed {
+						refreshCtx, refreshCancel := context.WithTimeout(ctx, 90*time.Second)
+						err = b.updateOnce(refreshCtx, b.refresh)
+						refreshCancel()
+						if err != nil {
+							fmt.Fprintln(os.Stderr, "nadkop: automatic refresh after rule list update failed; inspect service status and configuration diagnostics")
+						}
 					}
 				}
 			}
@@ -97,6 +99,27 @@ func Updater(ctx context.Context) error {
 }
 
 const listRetryInterval = 15 * time.Minute
+
+func (b backend) initialListAttempts() map[string]time.Time {
+	attempts := map[string]time.Time{}
+	data, err := os.ReadFile(b.config)
+	if err != nil {
+		return attempts
+	}
+	c, err := core.ReadConfig(bytes.NewReader(data))
+	if err != nil {
+		return attempts
+	}
+	for _, list := range c.Lists {
+		if !list.AutoUpdate {
+			continue
+		}
+		if _, modTime, err := core.ReadRuleListFile(b.listsRoot(), list); err == nil && modTime > 0 {
+			attempts[list.Name] = time.Unix(modTime, 0)
+		}
+	}
+	return attempts
+}
 
 func listsDueForUpdate(lists []core.RuleList, lastAttempt map[string]time.Time, now time.Time) []core.RuleList {
 	var due []core.RuleList
@@ -274,22 +297,44 @@ func instanceUsesGeneration(name string, command []string, currentDir string) bo
 	case "monitor":
 		return flagDirMatches(command, "-manifest", currentDir)
 	case "nfqws":
-		checked := false
-		for _, arg := range command {
-			for _, prefix := range []string{"--hostlist=", "--ipset="} {
-				if strings.HasPrefix(arg, prefix) {
-					checked = true
-					resolved, err := filepath.EvalSymlinks(filepath.Dir(strings.TrimPrefix(arg, prefix)))
-					if err != nil || resolved != currentDir {
-						return false
-					}
-				}
-			}
-		}
-		return checked
+		return nfqwsUsesGeneration(command, currentDir)
 	default:
 		return true
 	}
+}
+
+func nfqwsUsesGeneration(command []string, currentDir string) bool {
+	data, err := os.ReadFile(filepath.Join(currentDir, "nfqws-args.json"))
+	if err != nil {
+		return false
+	}
+	var args []string
+	if json.Unmarshal(data, &args) != nil || len(args) == 0 {
+		return false
+	}
+	if len(command) != len(args)+1 || command[0] != "/usr/sbin/nfqws" {
+		return false
+	}
+	for i, arg := range args {
+		got := command[i+1]
+		if arg == "--hostlist=/var/run/nadkop/current/zapret-hosts.txt" || arg == "--ipset=/var/run/nadkop/current/zapret-ips.txt" {
+			prefix, expPath, _ := strings.Cut(arg, "=")
+			prefix += "="
+			if !strings.HasPrefix(got, prefix) {
+				return false
+			}
+			gotPath := strings.TrimPrefix(got, prefix)
+			resolvedDir, err := filepath.EvalSymlinks(filepath.Dir(gotPath))
+			if err != nil || resolvedDir != currentDir || filepath.Base(gotPath) != filepath.Base(expPath) {
+				return false
+			}
+			continue
+		}
+		if got != arg {
+			return false
+		}
+	}
+	return true
 }
 
 func flagDirMatches(command []string, flagName, currentDir string) bool {

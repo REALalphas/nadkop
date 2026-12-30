@@ -52,11 +52,34 @@ type mockRuntimeState struct {
 	monitorGenDir   string
 	nfqwsRunning    bool
 	nfqwsGenDir     string
+	nfqwsCmd        []string
 	hasPrerouting   bool
 	hasForwardGuard bool
 	hasPostrouting  bool
 	hasFW4Exception bool
 	hasV4Policy     bool
+}
+
+func mockNFQWSCommand(genDir string) []string {
+	cmd := []string{"/usr/sbin/nfqws"}
+	data, err := os.ReadFile(filepath.Join(genDir, "nfqws-args.json"))
+	if err != nil {
+		return append(cmd, "--hostlist="+filepath.Join(genDir, "zapret-hosts.txt"))
+	}
+	var args []string
+	if json.Unmarshal(data, &args) != nil {
+		return append(cmd, "--hostlist="+filepath.Join(genDir, "zapret-hosts.txt"))
+	}
+	for _, arg := range args {
+		switch arg {
+		case "--hostlist=/var/run/nadkop/current/zapret-hosts.txt":
+			arg = "--hostlist=" + filepath.Join(genDir, "zapret-hosts.txt")
+		case "--ipset=/var/run/nadkop/current/zapret-ips.txt":
+			arg = "--ipset=" + filepath.Join(genDir, "zapret-ips.txt")
+		}
+		cmd = append(cmd, arg)
+	}
+	return cmd
 }
 
 func (m mockRuntimeState) runner() commandRunner {
@@ -100,6 +123,10 @@ func (m mockRuntimeState) runner() commandRunner {
 			if nfDir == "" {
 				nfDir = m.genDir
 			}
+			nfCmd := m.nfqwsCmd
+			if nfCmd == nil {
+				nfCmd = mockNFQWSCommand(nfDir)
+			}
 			payload := map[string]any{
 				"nadkop": map[string]any{
 					"instances": map[string]any{
@@ -116,7 +143,7 @@ func (m mockRuntimeState) runner() commandRunner {
 						"nfqws": map[string]any{
 							"running": m.nfqwsRunning,
 							"pid":     0,
-							"command": []string{"/usr/sbin/nfqws", "--hostlist=" + filepath.Join(nfDir, "zapret-hosts.txt")},
+							"command": nfCmd,
 						},
 					},
 				},
@@ -318,6 +345,23 @@ func TestUpdaterRefreshRestartsWhenRuntimeUnhealthyOrJournalPending(t *testing.T
 			name: "nfqws-stopped",
 			breakFn: func(_ *testing.T, _ backend, _ string, s *mockRuntimeState) {
 				s.nfqwsRunning = false
+			},
+		},
+		{
+			name: "nfqws-stale-generation",
+			breakFn: func(t *testing.T, b backend, activeGen string, s *mockRuntimeState) {
+				stale := filepath.Join(b.runtime, "generation.stale")
+				if err := os.MkdirAll(stale, 0700); err != nil {
+					t.Fatal(err)
+				}
+				rawArgs, err := os.ReadFile(filepath.Join(activeGen, "nfqws-args.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(stale, "nfqws-args.json"), rawArgs, 0600); err != nil {
+					t.Fatal(err)
+				}
+				s.nfqwsGenDir = stale
 			},
 		},
 		{
@@ -583,5 +627,360 @@ func TestGeoRPCIncludesListStatusesAndRejectsUnknownAction(t *testing.T) {
 	}
 	if _, err := b.call(context.Background(), "updategeo", request{Action: "unknown"}); err == nil {
 		t.Fatal("expected unknown updategeo action to fail")
+	}
+}
+
+func TestUpdaterRefreshSkipsNoOpRestartPureL4AndDomainlessL7Zapret(t *testing.T) {
+	rawNodes := []byte(`[{"tag":"A","protocol":"socks","settings":{"servers":[{"address":"198.51.100.1","port":2081}]}}]`)
+	cases := []struct {
+		name  string
+		rule  core.Rule
+		drift bool
+	}{
+		{
+			name: "pure-l4-skip-noop",
+			rule: core.Rule{Name: "Voice", Action: "zapret", Network: "udp", Ports: []string{"50000-65535"}},
+		},
+		{
+			name: "domainless-l7-skip-noop",
+			rule: core.Rule{Name: "Discord", Action: "zapret", ZapretL7: []string{"discord"}, Ports: []string{"50000-65535"}},
+		},
+		{
+			name:  "pure-l4-stale-args-restarts",
+			rule:  core.Rule{Name: "Voice", Action: "zapret", Network: "udp", Ports: []string{"50000-65535"}},
+			drift: true,
+		},
+		{
+			name:  "domainless-l7-stale-args-restarts",
+			rule:  core.Rule{Name: "Discord", Action: "zapret", ZapretL7: []string{"discord"}, Ports: []string{"50000-65535"}},
+			drift: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := fixture(t)
+			nodes, err := core.ParseSubscription("provider", rawNodes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			summaries, err := core.SyncServers(filepath.Join(filepath.Dir(b.config), "servers.json"), nodes, core.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := core.Config{
+				Default:             "direct",
+				SOCKSPort:           1080,
+				WANInterface:        "eth0",
+				UpdateIntervalHours: 6,
+				ZapretArgs:          []string{"--filter-tcp=443", "--dpi-desync=fake"},
+				Transparent: core.TransparentSettings{
+					Enabled:    true,
+					Interfaces: []string{"br-lan"},
+				},
+				Sources: []core.Source{{Name: "provider", URL: "https://example.test/sub"}},
+				Rules: []core.Rule{
+					tc.rule,
+					{Name: "AI", Action: "proxy", Domains: []string{"googleapis.com"}, NodeRef: summaries[0].ID},
+				},
+			}
+			encoded, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(b.config, encoded, 0600); err != nil {
+				t.Fatal(err)
+			}
+			activeGen := publishTestGeneration(t, b, cfg, nodes)
+			rawArgs, err := os.ReadFile(filepath.Join(activeGen, "nfqws-args.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(rawArgs), "--hostlist=") || strings.Contains(string(rawArgs), "--ipset=") {
+				t.Fatalf("expected no --hostlist=/--ipset= in %s, got %s", tc.name, rawArgs)
+			}
+			state := mockRuntimeState{
+				genDir:          activeGen,
+				xrayRunning:     true,
+				nfqwsRunning:    true,
+				hasPrerouting:   true,
+				hasForwardGuard: true,
+				hasPostrouting:  true,
+				hasFW4Exception: true,
+				hasV4Policy:     true,
+			}
+			if tc.drift {
+				cmd := mockNFQWSCommand(activeGen)
+				cmd[len(cmd)-1] = "--dpi-desync=multisplit"
+				state.nfqwsCmd = cmd
+			}
+			starts := 0
+			err = b.refreshWith(context.Background(), func(_ context.Context, s core.Source) ([]core.Node, error) {
+				return core.ParseSubscription(s.Name, rawNodes)
+			}, state.runner(), func(_ context.Context, _ string) error {
+				starts++
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("refresh failed: %v", err)
+			}
+			want := 0
+			if tc.drift {
+				want = 1
+			}
+			if starts != want {
+				t.Fatalf("got %d start(s), want %d", starts, want)
+			}
+		})
+	}
+}
+
+func TestInstanceUsesGenerationNFQWS(t *testing.T) {
+	root := t.TempDir()
+	realGen := filepath.Join(root, "real", "generation.active")
+	staleGen := filepath.Join(root, "real", "generation.stale")
+	if err := os.MkdirAll(realGen, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(staleGen, 0700); err != nil {
+		t.Fatal(err)
+	}
+	symlinkRoot := filepath.Join(root, "var-run")
+	if err := os.Symlink(filepath.Join(root, "real"), symlinkRoot); err != nil {
+		t.Fatal(err)
+	}
+	resolvedGen, err := filepath.EvalSymlinks(realGen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeArgs := func(dir string, args []string) {
+		t.Helper()
+		raw, err := json.Marshal(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "nfqws-args.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hostArgs := []string{"--qnum=200", "--hostlist=/var/run/nadkop/current/zapret-hosts.txt", "--dpi-desync=fake"}
+	ipsetArgs := []string{"--qnum=200", "--ipset=/var/run/nadkop/current/zapret-ips.txt", "--dpi-desync=fake"}
+	multiArgs := []string{
+		"--qnum=200",
+		"--hostlist=/var/run/nadkop/current/zapret-hosts.txt",
+		"--dpi-desync=fake",
+		"--new",
+		"--ipset=/var/run/nadkop/current/zapret-ips.txt",
+		"--dpi-desync=multisplit",
+	}
+	writeArgs(resolvedGen, hostArgs)
+	cases := []struct {
+		name string
+		args []string
+		cmd  []string
+		want bool
+	}{
+		{
+			name: "empty-command-keeps-compat",
+			args: hostArgs,
+			cmd:  nil,
+			want: true,
+		},
+		{
+			name: "hostlist-matching-gen",
+			args: hostArgs,
+			cmd:  []string{"/usr/sbin/nfqws", "--qnum=200", "--hostlist=" + filepath.Join(resolvedGen, "zapret-hosts.txt"), "--dpi-desync=fake"},
+			want: true,
+		},
+		{
+			name: "hostlist-matching-via-symlink",
+			args: hostArgs,
+			cmd:  []string{"/usr/sbin/nfqws", "--qnum=200", "--hostlist=" + filepath.Join(symlinkRoot, "generation.active", "zapret-hosts.txt"), "--dpi-desync=fake"},
+			want: true,
+		},
+		{
+			name: "hostlist-stale-gen",
+			args: hostArgs,
+			cmd:  []string{"/usr/sbin/nfqws", "--qnum=200", "--hostlist=" + filepath.Join(staleGen, "zapret-hosts.txt"), "--dpi-desync=fake"},
+			want: false,
+		},
+		{
+			name: "hostlist-wrong-basename",
+			args: hostArgs,
+			cmd:  []string{"/usr/sbin/nfqws", "--qnum=200", "--hostlist=" + filepath.Join(resolvedGen, "zapret-ips.txt"), "--dpi-desync=fake"},
+			want: false,
+		},
+		{
+			name: "ipset-matching-gen",
+			args: ipsetArgs,
+			cmd:  []string{"/usr/sbin/nfqws", "--qnum=200", "--ipset=" + filepath.Join(resolvedGen, "zapret-ips.txt"), "--dpi-desync=fake"},
+			want: true,
+		},
+		{
+			name: "ipset-matching-via-symlink",
+			args: ipsetArgs,
+			cmd:  []string{"/usr/sbin/nfqws", "--qnum=200", "--ipset=" + filepath.Join(symlinkRoot, "generation.active", "zapret-ips.txt"), "--dpi-desync=fake"},
+			want: true,
+		},
+		{
+			name: "ipset-stale-gen",
+			args: ipsetArgs,
+			cmd:  []string{"/usr/sbin/nfqws", "--qnum=200", "--ipset=" + filepath.Join(staleGen, "zapret-ips.txt"), "--dpi-desync=fake"},
+			want: false,
+		},
+		{
+			name: "ipset-wrong-basename",
+			args: ipsetArgs,
+			cmd:  []string{"/usr/sbin/nfqws", "--qnum=200", "--ipset=" + filepath.Join(resolvedGen, "zapret-hosts.txt"), "--dpi-desync=fake"},
+			want: false,
+		},
+		{
+			name: "multi-profile-matching-gen",
+			args: multiArgs,
+			cmd: []string{
+				"/usr/sbin/nfqws",
+				"--qnum=200",
+				"--hostlist=" + filepath.Join(resolvedGen, "zapret-hosts.txt"),
+				"--dpi-desync=fake",
+				"--new",
+				"--ipset=" + filepath.Join(resolvedGen, "zapret-ips.txt"),
+				"--dpi-desync=multisplit",
+			},
+			want: true,
+		},
+		{
+			name: "multi-profile-ipset-stale",
+			args: multiArgs,
+			cmd: []string{
+				"/usr/sbin/nfqws",
+				"--qnum=200",
+				"--hostlist=" + filepath.Join(resolvedGen, "zapret-hosts.txt"),
+				"--dpi-desync=fake",
+				"--new",
+				"--ipset=" + filepath.Join(staleGen, "zapret-ips.txt"),
+				"--dpi-desync=multisplit",
+			},
+			want: false,
+		},
+		{
+			name: "multi-profile-hostlist-stale",
+			args: multiArgs,
+			cmd: []string{
+				"/usr/sbin/nfqws",
+				"--qnum=200",
+				"--hostlist=" + filepath.Join(staleGen, "zapret-hosts.txt"),
+				"--dpi-desync=fake",
+				"--new",
+				"--ipset=" + filepath.Join(resolvedGen, "zapret-ips.txt"),
+				"--dpi-desync=multisplit",
+			},
+			want: false,
+		},
+		{
+			name: "extra-argument",
+			args: hostArgs,
+			cmd:  []string{"/usr/sbin/nfqws", "--qnum=200", "--hostlist=" + filepath.Join(resolvedGen, "zapret-hosts.txt"), "--dpi-desync=fake", "--debug"},
+			want: false,
+		},
+		{
+			name: "missing-argument",
+			args: hostArgs,
+			cmd:  []string{"/usr/sbin/nfqws", "--qnum=200", "--hostlist=" + filepath.Join(resolvedGen, "zapret-hosts.txt")},
+			want: false,
+		},
+		{
+			name: "pure-l4-matching",
+			args: []string{"--qnum=200", "--filter-udp=50000-65535", "--dpi-desync=fake"},
+			cmd:  []string{"/usr/sbin/nfqws", "--qnum=200", "--filter-udp=50000-65535", "--dpi-desync=fake"},
+			want: true,
+		},
+		{
+			name: "pure-l4-changed-arg",
+			args: []string{"--qnum=200", "--filter-udp=50000-65535", "--dpi-desync=fake"},
+			cmd:  []string{"/usr/sbin/nfqws", "--qnum=200", "--filter-udp=50000-65535", "--dpi-desync=multisplit"},
+			want: false,
+		},
+		{
+			name: "pure-l4-when-hostlist-expected",
+			args: hostArgs,
+			cmd:  []string{"/usr/sbin/nfqws", "--qnum=200", "--filter-udp=50000-65535", "--dpi-desync=fake"},
+			want: false,
+		},
+		{
+			name: "wrong-binary",
+			args: []string{"--qnum=200", "--filter-udp=50000-65535", "--dpi-desync=fake"},
+			cmd:  []string{"/usr/bin/nfqws", "--qnum=200", "--filter-udp=50000-65535", "--dpi-desync=fake"},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			writeArgs(resolvedGen, tc.args)
+			if got := instanceUsesGeneration("nfqws", tc.cmd, resolvedGen); got != tc.want {
+				t.Fatalf("instanceUsesGeneration = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	for _, rawCase := range []struct {
+		name string
+		raw  string
+		cmd  []string
+	}{
+		{name: "invalid-json", raw: `{not-json`, cmd: []string{"/usr/sbin/nfqws", "--qnum=200"}},
+		{name: "null-json", raw: `null`, cmd: []string{"/usr/sbin/nfqws"}},
+		{name: "empty-array", raw: `[]`, cmd: []string{"/usr/sbin/nfqws"}},
+	} {
+		t.Run(rawCase.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(resolvedGen, "nfqws-args.json"), []byte(rawCase.raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if instanceUsesGeneration("nfqws", rawCase.cmd, resolvedGen) {
+				t.Fatalf("expected %s nfqws-args.json to return false", rawCase.name)
+			}
+		})
+	}
+	if err := os.Remove(filepath.Join(resolvedGen, "nfqws-args.json")); err != nil {
+		t.Fatal(err)
+	}
+	if instanceUsesGeneration("nfqws", []string{"/usr/sbin/nfqws", "--qnum=200"}, resolvedGen) {
+		t.Fatal("expected missing nfqws-args.json to return false")
+	}
+}
+
+func TestUpdaterInitialListAttempts(t *testing.T) {
+	b := fixture(t)
+	fresh := core.RuleList{Name: "fresh", URL: "https://lists.example/fresh.txt", Kind: "domains", AutoUpdate: true}
+	missing := core.RuleList{Name: "missing", URL: "https://lists.example/missing.txt", Kind: "domains", AutoUpdate: true}
+	corrupt := core.RuleList{Name: "corrupt", URL: "https://lists.example/corrupt.txt", Kind: "domains", AutoUpdate: true}
+	manual := core.RuleList{Name: "manual", URL: "https://lists.example/manual.txt", Kind: "domains", AutoUpdate: false}
+	if _, _, err := core.InstallRuleListFile(b.listsRoot(), fresh, []byte("alpha.example\n")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := core.InstallRuleListFile(b.listsRoot(), manual, []byte("beta.example\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b.listsRoot(), "corrupt.txt"), []byte{0x00, 0xff}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := core.Config{Lists: []core.RuleList{fresh, missing, corrupt, manual}}
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(b.config, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	attempts := b.initialListAttempts()
+	if _, ok := attempts["fresh"]; !ok || attempts["fresh"].IsZero() {
+		t.Fatalf("expected fresh list to be seeded from mtime, got %+v", attempts)
+	}
+	for _, name := range []string{"missing", "corrupt", "manual"} {
+		if _, ok := attempts[name]; ok {
+			t.Fatalf("did not expect %q to be seeded, got %+v", name, attempts)
+		}
+	}
+	if due := listsDueForUpdate(cfg.Lists, attempts, attempts["fresh"].Add(time.Minute)); len(due) != 2 || due[0].Name != "missing" || due[1].Name != "corrupt" {
+		t.Fatalf("unexpected due lists after seeding: %+v", due)
 	}
 }
