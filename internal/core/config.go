@@ -626,7 +626,7 @@ func deriveNetworkFromZapretL7(l7 []string) string {
 // share this helper so their rules stay in sync.
 func resolveInlineZapretL7(r Rule, hasDomains, hasIPs bool) (network string, skipInline, pureL4 bool) {
 	network = r.Network
-	if hasDomains || hasIPs || len(r.Lists) > 0 {
+	if hasDomains || hasIPs || len(r.Domains) > 0 || len(r.IPs) > 0 || len(r.Sets) > 0 || len(r.Lists) > 0 {
 		return network, false, false
 	}
 	if r.Action == "zapret" && len(r.ZapretL7) > 0 {

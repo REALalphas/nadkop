@@ -458,6 +458,18 @@ func TestShadowingHoistedOrderAndBarrierSafeToMove(t *testing.T) {
 		t.Fatalf("expected SafeToMove=false across pure-L4 barrier, got %+v", got)
 	}
 
+	// Unexpanded or blank set with L4 transport is NOT a pure-L4 barrier.
+	nonBarrier := Config{Rules: []Rule{
+		{Domains: []string{"example.com"}, Action: "direct"},
+		{Sets: []string{"geosite:missing"}, Network: "udp", Ports: []string{"50000-65535"}, Action: "zapret"},
+		{Sets: []string{"  "}, Network: "tcp", Ports: []string{"443"}, Action: "zapret"},
+		{Domains: []string{"sub.example.com"}, Action: "block"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(nonBarrier, nil)
+	if len(got) != 1 || !got[0].SafeToMove {
+		t.Fatalf("expected SafeToMove=true across unexpanded/blank set rules, got %+v", got)
+	}
+
 	// Proxy domain rule hoisted above IP rule in the same segment preserves relative
 	// domain order and relative IP order accurately.
 	hoisted := Config{Rules: []Rule{
