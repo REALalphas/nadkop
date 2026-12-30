@@ -343,7 +343,7 @@ try {
  await page.evaluate(() => {window.holdProbe=false;window.releaseProbe();delete window.releaseProbe;});
  await page.waitForFunction(() => document.querySelector('[data-rule-index="1"] .nk-server-refresh').getAttribute('aria-busy')==='false');
  const beforeRetry=await page.evaluate(()=>window.probes.length);
- await page.evaluate(()=>{window.probeErrors=['Probe already running; retry in a few seconds'];});
+ await page.evaluate(()=>{window.probeErrors=['A probe is already running; retry in a few seconds'];});
  await refreshChecks.click();
  await page.waitForFunction(n=>window.probes.length>=n+2&&document.querySelector('[data-rule-index="1"] .nk-server-refresh').getAttribute('aria-busy')==='false',beforeRetry);
  assert.equal(await rule(1).locator('.nk-rule-servers>li:visible .nk-probe-result').textContent(),'10 ms');
