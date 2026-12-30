@@ -311,77 +311,72 @@ func compileRoutingPlan(c Config, geoPath, listsPath string, resolve refResolver
 					tcpDB = nil
 					udpDB = nil
 				}
-				// On domain/set/list-scoped rules (without IPs), scope domain-bearing
-				// L7 profiles (http, tls, quic) with --hostlist so trailing fallbacks
-				// never pull unrelated direct traffic into those profiles.
-				scopeDomainBearing := len(domains) > 0 && len(ips) == 0
-				emitL7 := func(dst *[][]string, protoFlag, filterPort string, hostlist bool, protos, desync []string) {
+				// Scope L7 profiles to match Xray routing:
+				// - domain-only rules: --hostlist for domain-bearing L7, unscoped for domainless/unknown (paired with trailing fallback).
+				// - IP-only rules: --ipset for all L7 protocols (no trailing fallback).
+				// - mixed domain+IP rules: separate --hostlist (domain-bearing) and --ipset (all L7) profiles; never AND them in one profile or emit unscoped profiles.
+				// - pure-L4 rules: unscoped.
+				hasDomains := len(domains) > 0
+				hasIPs := len(ips) > 0
+				const (
+					hostlistFlag = "--hostlist=/var/run/nadkop/current/zapret-hosts.txt"
+					ipsetFlag    = "--ipset=/var/run/nadkop/current/zapret-ips.txt"
+				)
+				emitL7 := func(dst *[][]string, scopeFlag, protoFlag, filterPort string, protos, desync []string) {
 					var prof []string
-					if hostlist {
-						prof = append(prof, "--hostlist=/var/run/nadkop/current/zapret-hosts.txt")
+					if scopeFlag != "" {
+						prof = append(prof, scopeFlag)
 					}
 					prof = append(prof, protoFlag+"="+filterPort, "--filter-l7="+strings.Join(protos, ","))
 					prof = append(prof, desync...)
 					*dst = append(*dst, prof)
 				}
+				emitScoped := func(protoFlag, filterPort string, dbProtos, dlProtos, desync []string) int {
+					allDL := append([]string{}, dlProtos...)
+					if hasUnknown {
+						allDL = append(allDL, "unknown")
+					}
+					allProtos := append(append([]string{}, dbProtos...), allDL...)
+					if len(allProtos) == 0 {
+						return 0
+					}
+					count := 0
+					switch {
+					case hasDomains && hasIPs:
+						if len(dbProtos) > 0 {
+							emitL7(&scopedL7Profiles, hostlistFlag, protoFlag, filterPort, dbProtos, desync)
+							count++
+						}
+						emitL7(&scopedL7Profiles, ipsetFlag, protoFlag, filterPort, allProtos, desync)
+						count++
+					case hasDomains:
+						if len(allDL) > 0 {
+							emitL7(&l7Profiles, "", protoFlag, filterPort, allDL, desync)
+							count++
+						}
+						if len(dbProtos) > 0 {
+							emitL7(&scopedL7Profiles, hostlistFlag, protoFlag, filterPort, dbProtos, desync)
+							count++
+						}
+					case hasIPs:
+						emitL7(&scopedL7Profiles, ipsetFlag, protoFlag, filterPort, allProtos, desync)
+						count++
+					default:
+						emitL7(&l7Profiles, "", protoFlag, filterPort, allProtos, desync)
+						count++
+					}
+					return count
+				}
 				emitted := 0
 				if allowUDP && (len(udpDB) > 0 || len(udpDL) > 0 || hasUnknown) {
-					udpEmitted := false
-					if scopeDomainBearing {
-						if len(udpDL) > 0 || hasUnknown {
-							protos := append([]string{}, udpDL...)
-							if hasUnknown {
-								protos = append(protos, "unknown")
-							}
-							emitL7(&l7Profiles, "--filter-udp", portList, false, protos, udpDesyncArgs)
-							emitted++
-							udpEmitted = true
-						}
-						if len(udpDB) > 0 {
-							emitL7(&scopedL7Profiles, "--filter-udp", portList, true, udpDB, udpDesyncArgs)
-							emitted++
-							udpEmitted = true
-						}
-					} else {
-						protos := append(append([]string{}, udpDB...), udpDL...)
-						if hasUnknown {
-							protos = append(protos, "unknown")
-						}
-						emitL7(&l7Profiles, "--filter-udp", portList, false, protos, udpDesyncArgs)
-						emitted++
-						udpEmitted = true
-					}
-					if udpEmitted {
+					if n := emitScoped("--filter-udp", portList, udpDB, udpDL, udpDesyncArgs); n > 0 {
+						emitted += n
 						plan.profilePorts["udp"] = append(plan.profilePorts["udp"], portList)
 					}
 				}
 				if allowTCP && (len(tcpDB) > 0 || len(tcpDL) > 0 || hasUnknown) {
-					tcpEmitted := false
-					if scopeDomainBearing {
-						if len(tcpDL) > 0 || hasUnknown {
-							protos := append([]string{}, tcpDL...)
-							if hasUnknown {
-								protos = append(protos, "unknown")
-							}
-							emitL7(&l7Profiles, "--filter-tcp", portList, false, protos, tcpDesyncArgs)
-							emitted++
-							tcpEmitted = true
-						}
-						if len(tcpDB) > 0 {
-							emitL7(&scopedL7Profiles, "--filter-tcp", portList, true, tcpDB, tcpDesyncArgs)
-							emitted++
-							tcpEmitted = true
-						}
-					} else {
-						protos := append(append([]string{}, tcpDB...), tcpDL...)
-						if hasUnknown {
-							protos = append(protos, "unknown")
-						}
-						emitL7(&l7Profiles, "--filter-tcp", portList, false, protos, tcpDesyncArgs)
-						emitted++
-						tcpEmitted = true
-					}
-					if tcpEmitted {
+					if n := emitScoped("--filter-tcp", portList, tcpDB, tcpDL, tcpDesyncArgs); n > 0 {
+						emitted += n
 						plan.profilePorts["tcp"] = append(plan.profilePorts["tcp"], portList)
 					}
 				}
@@ -586,8 +581,8 @@ func compileRoutingPlan(c Config, geoPath, listsPath string, resolve refResolver
 	sort.Strings(plan.zapretIPs)
 
 	// In nfqws, first matching profile wins. Emit in exact order:
-	// 1) L7 profiles (domainless + pure-L4), 2) hostlist-scoped domain-bearing
-	// L7 profiles, 3) --hostlist, 4) --ipset, 5) L4-only profiles.
+	// 1) L7 profiles (domainless + pure-L4), 2) hostlist/ipset-scoped L7
+	// profiles, 3) --hostlist, 4) --ipset, 5) L4-only profiles.
 	args := []string{"--qnum=200", "--uid=2147483647:2147483647", "--dpi-desync-fwmark=0x40000000"}
 	profileCount := 0
 	appendProfile := func(prof []string) {
