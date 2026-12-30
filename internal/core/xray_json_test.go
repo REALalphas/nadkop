@@ -1,9 +1,11 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -283,4 +285,175 @@ func TestXrayProfileWithLeadingBlackhole(t *testing.T) {
 			}
 		})
 	}
+}
+
+func parseRawJSONObjectUniqueKeys(t *testing.T, data []byte) map[string]json.RawMessage {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.Token()
+	if err != nil {
+		t.Fatalf("read opening token: %v (raw=%s)", err, data)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		t.Fatalf("expected '{', got %T (%v) (raw=%s)", tok, tok, data)
+	}
+	fields := make(map[string]json.RawMessage)
+	seenExact := make(map[string]bool)
+	seenLower := make(map[string]string)
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			t.Fatalf("read key token: %v (raw=%s)", err, data)
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			t.Fatalf("expected string key, got %T (%v) (raw=%s)", keyTok, keyTok, data)
+		}
+		if seenExact[key] {
+			t.Fatalf("duplicate key %q in raw JSON: %s", key, data)
+		}
+		lower := strings.ToLower(key)
+		if prev, exists := seenLower[lower]; exists {
+			t.Fatalf("case-insensitive duplicate keys %q and %q in raw JSON: %s", prev, key, data)
+		}
+		seenExact[key] = true
+		seenLower[lower] = key
+
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			t.Fatalf("decode value for key %q: %v (raw=%s)", key, err, data)
+		}
+		fields[key] = val
+	}
+	tok, err = dec.Token()
+	if err != nil {
+		t.Fatalf("read closing token: %v (raw=%s)", err, data)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '}' {
+		t.Fatalf("expected '}', got %T (%v) (raw=%s)", tok, tok, data)
+	}
+	if tok, err := dec.Token(); err != io.EOF {
+		t.Fatalf("unexpected trailing token %T (%v), err=%v (raw=%s)", tok, tok, err, data)
+	}
+	return fields
+}
+
+func TestNodeJSONCaseVariantKeysDoNotDuplicate(t *testing.T) {
+	knownKeys := []string{"tag", "protocol", "settings", "streamSettings", "location"}
+	assertNoKnownInExtra := func(t *testing.T, extra map[string]json.RawMessage) {
+		t.Helper()
+		for k := range extra {
+			for _, known := range knownKeys {
+				if strings.EqualFold(k, known) {
+					t.Fatalf("known field variant %q leaked into extra: %v", k, extra)
+				}
+			}
+		}
+	}
+
+	t.Run("case-variant keys only", func(t *testing.T) {
+		input := `{"Tag":"old-tag","Protocol":"vless","Settings":{"vnext":[]},"StreamSettings":{"network":"tcp"},"Location":{"city":"Berlin"},"mux":{"enabled":true},"proxySettings":{"tag":"relay","transportLayer":true},"sendThrough":"0.0.0.0"}`
+		var n Node
+		if err := json.Unmarshal([]byte(input), &n); err != nil {
+			t.Fatal(err)
+		}
+		if n.Tag != "old-tag" || n.Protocol != "vless" || len(n.Settings) == 0 || len(n.StreamSettings) == 0 {
+			t.Fatalf("known fields were not decoded: %+v", n)
+		}
+		assertNoKnownInExtra(t, n.extra)
+		if len(n.extra) != 3 {
+			t.Fatalf("expected 3 extra fields (mux, proxySettings, sendThrough), got %d: %v", len(n.extra), n.extra)
+		}
+		if n.Location != nil {
+			t.Fatalf("expected nil Location for non-canonical key, got %+v", n.Location)
+		}
+		n.Tag = "new-tag"
+		out, err := json.Marshal(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := parseRawJSONObjectUniqueKeys(t, out)
+		var tag string
+		if err := json.Unmarshal(fields["tag"], &tag); err != nil || tag != "new-tag" {
+			t.Fatalf("expected renamed tag, got %q (err=%v): %s", tag, err, out)
+		}
+		if string(fields["mux"]) != `{"enabled":true}` {
+			t.Fatalf("extra field mux lost or altered: %s", out)
+		}
+		if string(fields["proxySettings"]) != `{"tag":"relay","transportLayer":true}` {
+			t.Fatalf("extra field proxySettings lost or altered: %s", out)
+		}
+		if string(fields["sendThrough"]) != `"0.0.0.0"` {
+			t.Fatalf("extra field sendThrough lost or altered: %s", out)
+		}
+		if _, exists := fields["Location"]; exists {
+			t.Fatalf("non-canonical Location key present in raw JSON: %s", out)
+		}
+		if len(fields) != 7 {
+			t.Fatalf("expected 7 keys (tag, protocol, settings, streamSettings, mux, proxySettings, sendThrough), got %d: %s", len(fields), out)
+		}
+	})
+
+	t.Run("mixed canonical and alternate case with valid location", func(t *testing.T) {
+		input := `{"tag":"canon-tag","Tag":"alt-tag","protocol":"vless","PROTOCOL":"trojan","settings":{"vnext":[{"address":"canon.example"}]},"Settings":{"servers":[{"address":"alt.example"}]},"streamSettings":{"network":"tcp"},"StreamSettings":{"network":"ws"},"location":{"city":"Berlin"},"Location":{"city":"Paris"},"mux":{"enabled":true,"concurrency":4},"proxySettings":{"tag":"hop","transportLayer":true},"sendThrough":"127.0.0.1"}`
+		var n Node
+		if err := json.Unmarshal([]byte(input), &n); err != nil {
+			t.Fatal(err)
+		}
+		if n.Location == nil || n.Location.City != "Berlin" {
+			t.Fatalf("expected canonical location Berlin, got %+v", n.Location)
+		}
+		assertNoKnownInExtra(t, n.extra)
+		if len(n.extra) != 3 {
+			t.Fatalf("expected only mux, proxySettings, sendThrough in extra, got %d: %v", len(n.extra), n.extra)
+		}
+		n.Tag = "renamed-tag"
+		out, err := json.Marshal(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := parseRawJSONObjectUniqueKeys(t, out)
+		var tag string
+		if err := json.Unmarshal(fields["tag"], &tag); err != nil || tag != "renamed-tag" {
+			t.Fatalf("expected renamed tag, got %q (err=%v): %s", tag, err, out)
+		}
+		if _, exists := fields["Location"]; exists {
+			t.Fatalf("non-canonical Location key leaked into raw JSON: %s", out)
+		}
+		var loc ServerLocation
+		if err := json.Unmarshal(fields["location"], &loc); err != nil || loc.City != "Berlin" {
+			t.Fatalf("expected marshaled location Berlin, got %+v (err=%v): %s", loc, err, out)
+		}
+		if string(fields["mux"]) != `{"enabled":true,"concurrency":4}` {
+			t.Fatalf("extra field mux lost or altered: %s", out)
+		}
+		if string(fields["proxySettings"]) != `{"tag":"hop","transportLayer":true}` {
+			t.Fatalf("extra field proxySettings lost or altered: %s", out)
+		}
+		if string(fields["sendThrough"]) != `"127.0.0.1"` {
+			t.Fatalf("extra field sendThrough lost or altered: %s", out)
+		}
+		if len(fields) != 8 {
+			t.Fatalf("expected 8 keys (tag, location, protocol, settings, streamSettings, mux, proxySettings, sendThrough), got %d: %s", len(fields), out)
+		}
+	})
+
+	t.Run("alternate-case string Location", func(t *testing.T) {
+		var withStringLoc Node
+		if err := json.Unmarshal([]byte(`{"tag":"a","protocol":"socks","settings":{},"Location":"Tokyo"}`), &withStringLoc); err != nil {
+			t.Fatalf("unexpected error unmarshaling string Location: %v", err)
+		}
+		assertNoKnownInExtra(t, withStringLoc.extra)
+		if len(withStringLoc.extra) != 0 {
+			t.Fatalf("string Location leaked into extra: %v", withStringLoc.extra)
+		}
+		out, err := json.Marshal(withStringLoc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := parseRawJSONObjectUniqueKeys(t, out)
+		if _, exists := fields["Location"]; exists {
+			t.Fatalf("string Location leaked into raw JSON: %s", out)
+		}
+	})
 }

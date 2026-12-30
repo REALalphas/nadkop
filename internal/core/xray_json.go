@@ -43,6 +43,11 @@ func (n *Node) UnmarshalJSON(data []byte) error {
 	for _, key := range locationKeys {
 		delete(fields, key)
 	}
+	for key := range fields {
+		if strings.EqualFold(key, "location") {
+			delete(fields, key)
+		}
+	}
 	clean, err := json.Marshal(fields)
 	if err != nil {
 		return err
@@ -51,8 +56,13 @@ func (n *Node) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(clean, &decoded); err != nil {
 		return err
 	}
-	for _, key := range []string{"tag", "protocol", "settings", "streamSettings"} {
-		delete(fields, key)
+	for key := range fields {
+		for _, known := range []string{"tag", "protocol", "settings", "streamSettings"} {
+			if strings.EqualFold(key, known) {
+				delete(fields, key)
+				break
+			}
+		}
 	}
 	*n = Node(decoded)
 	n.Location, n.extra = location, fields
