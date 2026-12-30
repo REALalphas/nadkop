@@ -72,15 +72,19 @@ func UpdateGeoData(ctx context.Context, c Config, root string) error {
 		return err
 	}
 	candidate := &GeoDatabase{site: site, ip: ip}
-	for _, r := range c.Active().Rules {
-		domains, _, err := ruleMatches(r, candidate)
-		if err != nil {
-			return fmt.Errorf("Databases were not updated: %w", err)
-		}
-		if r.Action == "zapret" {
-			for _, d := range domains {
-				if !strings.HasPrefix(d, "domain:") && !strings.HasPrefix(d, "full:") {
-					return fmt.Errorf("Databases were not updated: Zapret set contains regexp/keyword")
+	active := c.Active()
+	expand := compileExpander(candidate, active.Rules)
+	for _, r := range active.Rules {
+		for _, set := range r.Sets {
+			domains, _, err := expand(set)
+			if err != nil {
+				return fmt.Errorf("Databases were not updated: %w", err)
+			}
+			if r.Action == "zapret" {
+				for _, d := range domains {
+					if !strings.HasPrefix(d, "domain:") && !strings.HasPrefix(d, "full:") {
+						return fmt.Errorf("Databases were not updated: Zapret set contains regexp/keyword")
+					}
 				}
 			}
 		}
