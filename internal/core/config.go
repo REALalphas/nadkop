@@ -213,10 +213,6 @@ func ReadConfig(r io.Reader) (Config, error) {
 		if utf8.RuneCountInString(r.Name) > 80 || strings.IndexFunc(r.Name, unicode.IsControl) >= 0 {
 			return c, ruleError(i, "name", "Name must be at most 80 characters without control characters.")
 		}
-		hasTransport := r.Network != "" || len(r.Ports) > 0 || len(r.ZapretL7) > 0
-		if len(r.Domains)+len(r.IPs)+len(r.Sets)+len(r.Lists) == 0 && !hasTransport {
-			return c, ruleError(i, "matchers", "No action target specified. Add a domain, IP/CIDR, set, list, or transport filter - one field is enough.")
-		}
 		if r.Network != "" {
 			network, err := normalizeNetworkSpec(r.Network)
 			if err != nil {
@@ -237,6 +233,10 @@ func ReadConfig(r io.Reader) (Config, error) {
 				return c, ruleError(i, "zapretL7", "%s", err.Error())
 			}
 			r.ZapretL7 = l7
+		}
+		hasTransport := r.Network != "" || len(r.Ports) > 0 || len(r.ZapretL7) > 0
+		if len(r.Domains)+len(r.IPs)+len(r.Sets)+len(r.Lists) == 0 && !hasTransport {
+			return c, ruleError(i, "matchers", "No action target specified. Add a domain, IP/CIDR, set, list, or transport filter - one field is enough.")
 		}
 		for j, value := range r.IPs {
 			v, err := normalizeIP(strings.TrimSpace(value))
