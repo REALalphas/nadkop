@@ -1837,7 +1837,7 @@ return view.extend({
     field('Geodatabase update interval, hours',input(settings.intervalHours||0,function(value){config.geodata=config.geodata||{};config.geodata.intervalHours=Number(value);changed();},'number'),'0 — default (24 hours); 1 to 168 — custom interval.'),
     field('Geosite URL',siteInput),
     field('GeoIP URL',ipInput),
-    button('Update databases',function(){return task(function(){return checked(api.updategeo(config.geodata||{})).then(function(value){geoCatalogue=value;renderGeoSettings(value);});});})
+    button('Update databases',function(){return task(function(){return checked(api.updategeo(config.geodata||{})).then(function(value){geoCatalogue=value;renderGeoSettings(value);paintActionCompatibility();if(validationAttempted)paintRuleErrors();});});})
    ].filter(Boolean);
    domReplace(geoSettingsBox,children);
   }
