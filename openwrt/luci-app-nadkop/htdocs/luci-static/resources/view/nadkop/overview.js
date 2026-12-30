@@ -1244,7 +1244,7 @@ return view.extend({
   }
   function isZapretUDPOnlyRule(rule) {
    var conditions = ruleMatchers(rule);
-   if (['domains','ips','sets'].some(function(key){return conditions[key]&&(rule[key]||[]).length;})) return false;
+   if (['domains','ips','sets','lists'].some(function(key){return conditions[key]&&(rule[key]||[]).length;})) return false;
    if (!conditions.transport) return false;
    if (rule.network === 'udp') return true;
    if (!rule.network && (rule.zapretL7 || []).length) return rule.zapretL7.every(function(p){return !!zapretL7UDPOnly[p];});
