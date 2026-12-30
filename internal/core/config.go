@@ -620,6 +620,42 @@ func deriveNetworkFromZapretL7(l7 []string) string {
 	}
 }
 
+// resolveInlineZapretL7 computes the effective inline network, whether inline
+// rule emission is skipped (deferred to trailing fallback), and whether a rule
+// compiles to a pure-L4 barrier. Both compileRoutingPlan and shadowing analysis
+// share this helper so their rules stay in sync.
+func resolveInlineZapretL7(r Rule, hasDomains, hasIPs bool) (network string, skipInline, pureL4 bool) {
+	network = r.Network
+	if hasDomains || hasIPs || len(r.Lists) > 0 {
+		return network, false, false
+	}
+	if r.Action == "zapret" && len(r.ZapretL7) > 0 {
+		allowTCP := r.Network == "" || strings.Contains(r.Network, "tcp")
+		hasDomainBearingTCP := false
+		for _, proto := range r.ZapretL7 {
+			if allowedZapretL7[proto] == "tcp" && !domainlessZapretL7[proto] {
+				hasDomainBearingTCP = true
+				break
+			}
+		}
+		dlTCP, dlUDP := domainlessL7Protocols(r.ZapretL7, r.Network)
+		if len(dlTCP) > 0 || len(dlUDP) > 0 {
+			// Defer domainless TCP/UDP to the trailing fallback so it never
+			// hijacks later VPN/block rules or creates an L4 barrier. Keep
+			// explicit domain-bearing TCP inline if present.
+			if allowTCP && hasDomainBearingTCP {
+				network = "tcp"
+			} else {
+				return "", true, false
+			}
+		} else if network == "" {
+			network = deriveNetworkFromZapretL7(r.ZapretL7)
+		}
+	}
+	port := strings.Join(r.Ports, ",")
+	return network, false, network != "" || port != ""
+}
+
 func isZapretUDPOnlyRule(r Rule) bool {
 	if len(r.Domains)+len(r.IPs)+len(r.Sets)+len(r.Lists) > 0 {
 		return false

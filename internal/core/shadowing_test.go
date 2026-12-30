@@ -594,3 +594,189 @@ func TestShadowingRemoteListExpansion(t *testing.T) {
 		t.Fatalf("expected graceful fallback to exact list-name matching, got %+v", got)
 	}
 }
+
+func TestShadowingZapretL7PureL4AndEffectiveNetwork(t *testing.T) {
+	// Zapret L7 rule with only domain-bearing TCP and no network/ports derives
+	// inline network "tcp" and acts as a pure-L4 catch-all for TCP rules only.
+	tlsOnly := Config{Rules: []Rule{
+		{Name: "TLS Catchall", ZapretL7: []string{"tls"}, Action: "zapret"},
+		{Name: "TCP Rule", Domains: []string{"example.com"}, Network: "tcp", Ports: []string{"443"}, Action: "block"},
+		{Name: "UDP Rule", Domains: []string{"udp.example.com"}, Network: "udp", Ports: []string{"443"}, Action: "block"},
+		{Name: "Any Rule", Domains: []string{"any.example.com"}, Action: "block"},
+	}}
+	got := AnalyzeRuleShadowingWithDB(tlsOnly, nil)
+	if len(got) != 1 {
+		t.Fatalf("expected only TCP rule to be shadowed by TLS-only zapret catch-all, got %+v", got)
+	}
+	if got[0].RuleIndex != 1 || got[0].ShadowedBy != 0 || got[0].OverlapPct != 100 || got[0].SafeToMove {
+		t.Fatalf("unexpected TLS catch-all finding: %+v", got[0])
+	}
+
+	// Zapret L7 rule covering both TCP and UDP without network/ports derives "tcp,udp"
+	// and shadows unconstrained rules as well.
+	tcpUDP := Config{Rules: []Rule{
+		{ZapretL7: []string{"tls", "quic"}, Action: "zapret"},
+		{Domains: []string{"example.com"}, Action: "block"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(tcpUDP, nil)
+	if len(got) != 1 || got[0].RuleIndex != 1 || got[0].ShadowedBy != 0 || got[0].OverlapPct != 100 || got[0].SafeToMove {
+		t.Fatalf("expected tcp,udp zapret L7 catch-all to shadow unconstrained rule, got %+v", got)
+	}
+
+	// Mixed network "tcp,udp" with ["tls", "stun"] narrows inline network to "tcp"
+	// (deferring domainless stun UDP to trailing fallback).
+	mixedTCP := Config{Rules: []Rule{
+		{Network: "tcp,udp", ZapretL7: []string{"tls", "stun"}, Action: "zapret"},
+		{Domains: []string{"example.com"}, Network: "tcp", Ports: []string{"443"}, Action: "block"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(mixedTCP, nil)
+	if len(got) != 1 || got[0].RuleIndex != 1 || got[0].ShadowedBy != 0 || got[0].OverlapPct != 100 || got[0].SafeToMove {
+		t.Fatalf("expected mixed tcp,udp [tls,stun] to shadow TCP rule inline, got %+v", got)
+	}
+	mixedUDP := Config{Rules: []Rule{
+		{Network: "tcp,udp", ZapretL7: []string{"tls", "stun"}, Action: "zapret"},
+		{Domains: []string{"example.com"}, Network: "udp", Ports: []string{"443"}, Action: "block"},
+	}}
+	if got := AnalyzeRuleShadowingWithDB(mixedUDP, nil); len(got) != 0 {
+		t.Fatalf("expected mixed tcp,udp [tls,stun] NOT to shadow UDP rule inline, got %+v", got)
+	}
+
+	// Pure-L4 Zapret L7 rule without network/ports creates a barrier that blocks SafeToMove.
+	l7Barrier := Config{Rules: []Rule{
+		{Domains: []string{"example.com"}, Action: "direct"},
+		{ZapretL7: []string{"tls"}, Action: "zapret"},
+		{Domains: []string{"sub.example.com"}, Action: "block"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(l7Barrier, nil)
+	if len(got) != 1 || got[0].RuleIndex != 2 || got[0].ShadowedBy != 0 || got[0].SafeToMove {
+		t.Fatalf("expected SafeToMove=false across Zapret L7 pure-L4 barrier, got %+v", got)
+	}
+
+	// Same barrier with a mixed tcp,udp + [tls,stun] rule also blocks SafeToMove.
+	mixedBarrier := Config{Rules: []Rule{
+		{Domains: []string{"example.com"}, Action: "direct"},
+		{Network: "tcp,udp", ZapretL7: []string{"tls", "stun"}, Action: "zapret"},
+		{Domains: []string{"sub.example.com"}, Action: "block"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(mixedBarrier, nil)
+	if len(got) != 1 || got[0].RuleIndex != 2 || got[0].ShadowedBy != 0 || got[0].SafeToMove {
+		t.Fatalf("expected SafeToMove=false across mixed Zapret L7 barrier, got %+v", got)
+	}
+
+	// Purely domainless Zapret L7 rule (deferred to trailing fallback) is NOT an inline barrier
+	// and does not shadow inline rules.
+	deferred := Config{Rules: []Rule{
+		{Domains: []string{"example.com"}, Action: "direct"},
+		{ZapretL7: []string{"stun"}, Action: "zapret"},
+		{Domains: []string{"sub.example.com"}, Network: "udp", Ports: []string{"3478"}, Action: "block"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(deferred, nil)
+	if len(got) != 1 || got[0].RuleIndex != 2 || got[0].ShadowedBy != 0 || !got[0].SafeToMove {
+		t.Fatalf("expected deferred domainless zapret L7 rule not to block SafeToMove or shadow inline, got %+v", got)
+	}
+
+	// Earlier domain rule takes precedence over later pure-L4 rule in compiled order,
+	// while SafeToMove remains false because the pure-L4 barrier sits between them.
+	orderCheck := Config{Rules: []Rule{
+		{Domains: []string{"example.com"}, Action: "direct"},
+		{ZapretL7: []string{"tls"}, Action: "zapret"},
+		{Domains: []string{"sub.example.com"}, Network: "tcp", Ports: []string{"443"}, Action: "block"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(orderCheck, nil)
+	if len(got) != 1 || got[0].RuleIndex != 2 || got[0].ShadowedBy != 0 || got[0].SafeToMove {
+		t.Fatalf("expected earlier domain rule to take precedence with SafeToMove=false, got %+v", got)
+	}
+
+	// Direct AnalyzeRuleShadowingWithDB call with unnormalized ZapretL7 still agrees with compile.go.
+	unnormalized := Config{Rules: []Rule{
+		{Network: " TCP , UDP ", ZapretL7: []string{"TLS, STUN", "tls"}, Action: "zapret"},
+		{Domains: []string{"example.com"}, Network: "tcp", Ports: []string{"443"}, Action: "block"},
+		{Domains: []string{"udp.example.com"}, Network: "udp", Ports: []string{"443"}, Action: "block"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(unnormalized, nil)
+	if len(got) != 1 || got[0].RuleIndex != 1 || got[0].ShadowedBy != 0 || got[0].SafeToMove {
+		t.Fatalf("expected unnormalized ZapretL7/Network to resolve inline tcp only, got %+v", got)
+	}
+
+	// Direct AnalyzeRuleShadowingWithDB calls with unnormalized Ports must use
+	// normalized activeRules transport (not raw strings.Join).
+	for _, rawPorts := range [][]string{{"443,"}, {"443", ""}} {
+		unnormCatchall := Config{Rules: []Rule{
+			{Network: "tcp,udp", ZapretL7: []string{"tls", "stun"}, Ports: rawPorts, Action: "zapret"},
+			{Domains: []string{"example.com"}, Network: "tcp", Ports: []string{"443"}, Action: "block"},
+			{Domains: []string{"udp.example.com"}, Network: "udp", Ports: []string{"443"}, Action: "block"},
+		}}
+		got = AnalyzeRuleShadowingWithDB(unnormCatchall, nil)
+		if len(got) != 1 || got[0].RuleIndex != 1 || got[0].ShadowedBy != 0 || got[0].OverlapPct != 100 || got[0].SafeToMove {
+			t.Fatalf("expected unnormalized Ports %v on Zapret L7 catch-all to shadow TCP:443 only, got %+v", rawPorts, got)
+		}
+	}
+
+	// Intermediate rule with unnormalized Ports must still prevent false SafeToMove=true.
+	unnormIntermediate := Config{Rules: []Rule{
+		{Domains: []string{"alpha.test"}, Action: "direct"},
+		{Domains: []string{"sub.beta.test"}, Ports: []string{"443,"}, Action: "direct"},
+		{Domains: []string{"sub.alpha.test", "beta.test"}, Ports: []string{"443"}, Action: "block"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(unnormIntermediate, nil)
+	if len(got) != 1 || got[0].RuleIndex != 2 || got[0].ShadowedBy != 0 || got[0].Scope != "item" || got[0].Item != "sub.alpha.test" || got[0].SafeToMove {
+		t.Fatalf("expected SafeToMove=false with unnormalized intermediate Ports, got %+v", got)
+	}
+
+	// Pure-L4 Zapret L7 rule BEFORE a domain rule takes precedence (ShadowedBy == 0).
+	l4BeforeDomain := Config{Rules: []Rule{
+		{ZapretL7: []string{"tls"}, Action: "zapret"},
+		{Domains: []string{"example.com"}, Action: "direct"},
+		{Domains: []string{"sub.example.com"}, Network: "tcp", Ports: []string{"443"}, Action: "block"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(l4BeforeDomain, nil)
+	if len(got) != 1 || got[0].RuleIndex != 2 || got[0].ShadowedBy != 0 || got[0].SafeToMove {
+		t.Fatalf("expected pure-L4 rule at index 0 to take precedence over domain rule, got %+v", got)
+	}
+
+	// Mixed ["tls", "unknown"] narrows inline to "tcp" (catches TCP, not UDP).
+	tlsUnknownTCP := Config{Rules: []Rule{
+		{ZapretL7: []string{"tls", "unknown"}, Action: "zapret"},
+		{Domains: []string{"example.com"}, Network: "tcp", Ports: []string{"443"}, Action: "block"},
+		{Domains: []string{"udp.example.com"}, Network: "udp", Ports: []string{"443"}, Action: "block"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(tlsUnknownTCP, nil)
+	if len(got) != 1 || got[0].RuleIndex != 1 || got[0].ShadowedBy != 0 || got[0].OverlapPct != 100 || got[0].SafeToMove {
+		t.Fatalf("expected [tls,unknown] to shadow TCP inline only, got %+v", got)
+	}
+
+	// Purely domainless ["unknown"] is fully deferred to trailing fallback and is not a barrier.
+	unknownOnly := Config{Rules: []Rule{
+		{Domains: []string{"example.com"}, Action: "direct"},
+		{ZapretL7: []string{"unknown"}, Action: "zapret"},
+		{Domains: []string{"sub.example.com"}, Network: "tcp", Ports: []string{"443"}, Action: "block"},
+	}}
+	got = AnalyzeRuleShadowingWithDB(unknownOnly, nil)
+	if len(got) != 1 || got[0].RuleIndex != 2 || got[0].ShadowedBy != 0 || !got[0].SafeToMove {
+		t.Fatalf("expected [unknown] Zapret L7 rule to be deferred and not block SafeToMove, got %+v", got)
+	}
+}
+
+func TestReadShadowingDraftNormalizesZapretL7(t *testing.T) {
+	draft := `{"rules":[
+		{"name":"L7","zapretL7":["TLS, QUIC","tls"],"action":"zapret"},
+		{"name":"Later","domains":["example.com"],"action":"block"}
+	]}`
+	cfg, err := ReadShadowingDraft(strings.NewReader(draft))
+	if err != nil {
+		t.Fatalf("expected draft parse to succeed, got %v", err)
+	}
+	if got := strings.Join(cfg.Rules[0].ZapretL7, ","); got != "tls,quic" {
+		t.Fatalf("expected normalized zapretL7 tls,quic, got %q", got)
+	}
+	findings := AnalyzeRuleShadowingWithDB(cfg, nil)
+	if len(findings) != 1 || findings[0].RuleIndex != 1 || findings[0].ShadowedBy != 0 || findings[0].SafeToMove {
+		t.Fatalf("expected normalized draft ZapretL7 catch-all to shadow later rule, got %+v", findings)
+	}
+
+	// Invalid ZapretL7 remains accepted leniently by ReadShadowingDraft.
+	invalidDraft := `{"rules":[{"zapretL7":["not-a-proto"],"action":"zapret"}]}`
+	if _, err := ReadShadowingDraft(strings.NewReader(invalidDraft)); err != nil {
+		t.Fatalf("expected invalid zapretL7 draft to parse leniently, got %v", err)
+	}
+}

@@ -89,6 +89,11 @@ func ReadShadowingDraft(r io.Reader) (Config, error) {
 				rl.Ports = norm
 			}
 		}
+		if len(rl.ZapretL7) > 0 {
+			if norm, err := normalizeZapretL7(rl.ZapretL7); err == nil {
+				rl.ZapretL7 = norm
+			}
+		}
 	}
 	c.Rules = raw.Rules
 	c.Lists = raw.Lists
@@ -271,29 +276,13 @@ func AnalyzeRuleShadowingWithAssets(c Config, geoPath, listsPath string) []Shado
 			break
 		}
 	}
-	transports := make([]RuleTransport, len(c.Rules))
-	for i := range c.Rules {
-		r := c.Rules[i].Active()
-		transports[i] = RuleTransport{
-			Network: r.Network,
-			Ports:   strings.Join(r.Ports, ","),
-		}
-	}
-	return analyzeRuleShadowingWithAssets(c, db, listsPath, transports)
+	return analyzeRuleShadowingWithAssets(c, db, listsPath, nil)
 }
 
 // AnalyzeRuleShadowingWithDB runs shadowing diagnostics using an already-opened
 // GeoDatabase (which may be nil to skip set expansion) without reading list files.
 func AnalyzeRuleShadowingWithDB(c Config, db *GeoDatabase) []ShadowingFinding {
-	transports := make([]RuleTransport, len(c.Rules))
-	for i := range c.Rules {
-		r := c.Rules[i].Active()
-		transports[i] = RuleTransport{
-			Network: r.Network,
-			Ports:   strings.Join(r.Ports, ","),
-		}
-	}
-	return analyzeRuleShadowingWithAssets(c, db, "", transports)
+	return analyzeRuleShadowingWithAssets(c, db, "", nil)
 }
 
 type shadowSlot struct {
@@ -303,9 +292,10 @@ type shadowSlot struct {
 	isPureL4 bool
 }
 
-func buildShadowSlots(activeRules []Rule, ruleTargets []compiledTargets) ([]shadowSlot, []bool) {
+func buildShadowSlots(activeRules []Rule, ruleTargets []compiledTargets) ([]shadowSlot, []bool, []string) {
 	n := len(activeRules)
 	pureL4 := make([]bool, n)
+	inlineNetworks := make([]string, n)
 	type entryMeta struct {
 		ruleIdx int
 		action  string
@@ -319,26 +309,10 @@ func buildShadowSlots(activeRules []Rule, ruleTargets []compiledTargets) ([]shad
 		t := ruleTargets[i]
 		hasD := len(t.domains) > 0 || len(t.opaqueD) > 0
 		hasI := len(t.ips) > 0 || len(t.opaqueI) > 0
-		skipInline := false
-		if r.Action == "zapret" && !hasD && !hasI && len(r.Lists) == 0 && len(r.ZapretL7) > 0 {
-			dlTCP, dlUDP := domainlessL7Protocols(r.ZapretL7, r.Network)
-			if len(dlTCP) > 0 || len(dlUDP) > 0 {
-				allowTCP := r.Network == "" || strings.Contains(r.Network, "tcp")
-				hasDomainBearingTCP := false
-				for _, proto := range r.ZapretL7 {
-					if allowedZapretL7[proto] == "tcp" && !domainlessZapretL7[proto] {
-						hasDomainBearingTCP = true
-						break
-					}
-				}
-				if !(allowTCP && hasDomainBearingTCP) {
-					skipInline = true
-				}
-			}
-		}
-		isL4 := !skipInline && !hasD && !hasI && len(r.Lists) == 0 && (r.Network != "" || len(r.Ports) > 0)
+		effNet, skipInline, isL4 := resolveInlineZapretL7(r, hasD, hasI)
+		inlineNetworks[i] = effNet
 		pureL4[i] = isL4
-		if !hasD && !hasI && !isL4 {
+		if skipInline || (!hasD && !hasI && !isL4) {
 			continue
 		}
 		entries = append(entries, entryMeta{
@@ -401,7 +375,7 @@ func buildShadowSlots(activeRules []Rule, ruleTargets []compiledTargets) ([]shad
 		segment = append(segment, e)
 	}
 	flushSegment(segment)
-	return slots, pureL4
+	return slots, pureL4, inlineNetworks
 }
 
 func analyzeRuleShadowingWithTransports(c Config, db *GeoDatabase, transports []RuleTransport) []ShadowingFinding {
@@ -428,18 +402,44 @@ func analyzeRuleShadowingWithAssets(c Config, db *GeoDatabase, listsPath string,
 	for i := range c.Rules {
 		r := c.Rules[i].Active()
 		r.Name = sanitizeRuleName(r.Name)
+		if r.Network != "" {
+			if norm, err := normalizeNetworkSpec(r.Network); err == nil {
+				r.Network = norm
+			}
+		}
+		if len(r.Ports) > 0 {
+			if norm, err := normalizePorts(r.Ports); err == nil {
+				r.Ports = norm
+			}
+		}
+		if len(r.ZapretL7) > 0 {
+			if norm, err := normalizeZapretL7(r.ZapretL7); err == nil {
+				r.ZapretL7 = norm
+			}
+		}
 		activeRules[i] = r
 		ruleTargets[i], ruleItems[i] = collectRuleTargetsAndItems(r, expand, expandList, listKinds)
 	}
 
-	transportOf := func(i int) RuleTransport {
-		if i >= 0 && i < len(transports) {
-			return transports[i]
-		}
-		return RuleTransport{}
-	}
+	slots, pureL4, inlineNetworks := buildShadowSlots(activeRules, ruleTargets)
 
-	slots, pureL4 := buildShadowSlots(activeRules, ruleTargets)
+	transportOf := func(i int) RuleTransport {
+		var tr RuleTransport
+		if transports != nil {
+			if i >= 0 && i < len(transports) {
+				tr = transports[i]
+			}
+		} else if i >= 0 && i < len(activeRules) {
+			tr = RuleTransport{
+				Network: activeRules[i].Network,
+				Ports:   strings.Join(activeRules[i].Ports, ","),
+			}
+		}
+		if i >= 0 && i < len(inlineNetworks) && pureL4[i] {
+			tr.Network = inlineNetworks[i]
+		}
+		return tr
+	}
 
 	domTrie := &domainTrieNode{}
 	ips := &ipPrefixIndex{
@@ -454,18 +454,25 @@ func analyzeRuleShadowingWithAssets(c Config, db *GeoDatabase, listsPath string,
 	// Per-rule and per-item hits accumulated across slots in compiled order.
 	ruleHits := make([]map[int]int, n)
 	itemHits := make([][]map[int]int, n)
+	pureL4Coverer := make([]int, n)
 	for i := 0; i < n; i++ {
 		itemHits[i] = make([]map[int]int, len(ruleItems[i]))
+		pureL4Coverer[i] = -1
 	}
-	// Track domain/IP precedence separately in effective compiled order.
+	// Track domain/IP/L4 precedence separately in effective compiled order.
 	dOrder := make([]int, n)
 	iOrder := make([]int, n)
+	l4Order := make([]int, n)
 	for idx := range dOrder {
 		dOrder[idx] = -1
 		iOrder[idx] = -1
+		l4Order[idx] = -1
 	}
 	pos := 0
 	for _, s := range slots {
+		if s.isPureL4 && l4Order[s.ruleIdx] == -1 {
+			l4Order[s.ruleIdx] = pos
+		}
 		if s.emitD && dOrder[s.ruleIdx] == -1 {
 			dOrder[s.ruleIdx] = pos
 		}
@@ -505,11 +512,22 @@ func analyzeRuleShadowingWithAssets(c Config, db *GeoDatabase, listsPath string,
 	}
 
 	// Track deduplicated rule-level hits per slot using seen sets for rule targets.
+	var seenPureL4 []int
 	for _, s := range slots {
+		i := s.ruleIdx
+		if pureL4Coverer[i] == -1 {
+			ti := transportOf(i)
+			for _, earlier := range seenPureL4 {
+				if TransportCovers(transportOf(earlier), ti) {
+					pureL4Coverer[i] = earlier
+					break
+				}
+			}
+		}
 		if s.isPureL4 {
+			seenPureL4 = append(seenPureL4, i)
 			continue
 		}
-		i := s.ruleIdx
 		items := ruleItems[i]
 		// Per-item checks for targets emitted in this slot.
 		for itIdx, it := range items {
@@ -634,6 +652,9 @@ func analyzeRuleShadowingWithAssets(c Config, db *GeoDatabase, listsPath string,
 	}
 
 	earlierPrecedence := func(earlier, later int) int {
+		if l4Order[earlier] >= 0 {
+			return l4Order[earlier]
+		}
 		best := n * 4
 		if dOrder[earlier] >= 0 && dOrder[later] >= 0 && dOrder[earlier] < dOrder[later] {
 			best = dOrder[earlier]
@@ -675,6 +696,9 @@ func analyzeRuleShadowingWithAssets(c Config, db *GeoDatabase, listsPath string,
 		// 1) Rule-level shadowing (preserves existing behavior + enriches fields).
 		t := ruleTargets[i]
 		total := t.count()
+		bestEarlier := -1
+		bestOverlap := 0
+		bestPct := 0
 		if total > 0 && !t.partial && len(ruleHits[i]) > 0 {
 			for _, earlier := range sortedCandidates(ruleHits[i], i) {
 				overlap := ruleHits[i][earlier]
@@ -684,12 +708,31 @@ func analyzeRuleShadowingWithAssets(c Config, db *GeoDatabase, listsPath string,
 				if !TransportCovers(transportOf(earlier), tb) {
 					continue
 				}
-				pct := (overlap * 100) / total
-				safe := isSafe(i, earlier)
-				findings = append(findings, buildShadowingFinding(earlier, activeRules[earlier], i, activeRules[i], overlap, total, pct, safe))
-				ruleShadowedBy = earlier
+				bestEarlier = earlier
+				bestOverlap = overlap
+				bestPct = (overlap * 100) / total
 				break
 			}
+		}
+		if l4Earlier := pureL4Coverer[i]; l4Earlier >= 0 {
+			if bestEarlier < 0 || earlierPrecedence(l4Earlier, i) < earlierPrecedence(bestEarlier, i) {
+				bestEarlier = l4Earlier
+				if !t.partial {
+					bestOverlap = total
+				} else {
+					bestOverlap = 0
+				}
+				bestPct = 100
+			}
+		}
+		if bestEarlier >= 0 {
+			safe := isSafe(i, bestEarlier)
+			overlapTotal := total
+			if bestEarlier == pureL4Coverer[i] && t.partial {
+				overlapTotal = 0
+			}
+			findings = append(findings, buildShadowingFinding(bestEarlier, activeRules[bestEarlier], i, activeRules[i], bestOverlap, overlapTotal, bestPct, safe))
+			ruleShadowedBy = bestEarlier
 		}
 
 		// 2) Per-item shadowing (catches shadowed sets/lists/domains/IPs inside large rules).
@@ -705,6 +748,10 @@ func analyzeRuleShadowingWithAssets(c Config, db *GeoDatabase, listsPath string,
 			for _, earlier := range sortedCandidates(hits, i) {
 				if earlier == ruleShadowedBy {
 					// Already reported at rule level for the same rule pair.
+					continue
+				}
+				if l4Earlier := pureL4Coverer[i]; l4Earlier >= 0 && earlierPrecedence(l4Earlier, i) < earlierPrecedence(earlier, i) {
+					// Already 100% shadowed by an earlier pure-L4 catch-all before this candidate is reached.
 					continue
 				}
 				if sameRuleOutcome(activeRules[earlier], activeRules[i]) {

@@ -378,21 +378,6 @@ func compileRoutingPlan(c Config, geoPath, listsPath string, resolve refResolver
 						trailingUDPPorts = append(trailingUDPPorts, port)
 					}
 				}
-				if len(domains) == 0 && len(ips) == 0 && len(r.Lists) == 0 {
-					if emitTrailingTCP || emitTrailingUDP {
-						// Defer domainless TCP/UDP to the trailing fallback so it never
-						// hijacks later VPN/block rules or creates an L4 barrier. Keep
-						// explicit domain-bearing TCP inline if present.
-						if allowTCP && len(tcpDB) > 0 {
-							network = "tcp"
-						} else {
-							network = ""
-							skipInline = true
-						}
-					} else if network == "" {
-						network = deriveNetworkFromZapretL7(r.ZapretL7)
-					}
-				}
 			} else if len(domains) == 0 && len(ips) == 0 && len(r.Lists) == 0 {
 				if allowUDP {
 					prof := []string{"--filter-udp=" + portList}
@@ -408,7 +393,8 @@ func compileRoutingPlan(c Config, geoPath, listsPath string, resolve refResolver
 				}
 			}
 		}
-		pureL4 := !skipInline && len(domains) == 0 && len(ips) == 0 && len(r.Lists) == 0 && (network != "" || port != "")
+		var pureL4 bool
+		network, skipInline, pureL4 = resolveInlineZapretL7(r, len(domains) > 0, len(ips) > 0)
 		if skipInline || (len(domains) == 0 && len(ips) == 0 && !pureL4) {
 			continue
 		}
