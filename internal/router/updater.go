@@ -84,7 +84,7 @@ func Updater(ctx context.Context) error {
 				cancel()
 				if err != nil {
 					fmt.Fprintln(os.Stderr, "nadkop: automatic update check failed:", err)
-				} else if status.Available && !status.Downgrade {
+				} else if !status.active() && status.Available && !status.Downgrade {
 					startCtx, startCancel := context.WithTimeout(ctx, 15*time.Second)
 					if _, err := b.startSelfUpdateWorker(startCtx); err != nil {
 						fmt.Fprintln(os.Stderr, "nadkop: automatic update launch failed:", err)
