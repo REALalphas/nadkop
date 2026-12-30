@@ -195,11 +195,14 @@ func TestProductStopRemovesOwnedPoliciesAndCurrent(t *testing.T) {
 }
 
 func TestProductListenerParser(t *testing.T) {
-	data := []byte("  sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n 0: 0100007F:0438 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 12345 1\n 1: 0100007F:0438 00000000:0000 01 00000000:00000000 00:00000000 00000000 1000 0 222 1\n")
+	data := []byte("  sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n" +
+		" 0: 0100007F:0438 00000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 12345 1\n" +
+		" 1: 0100007F:0438 01010101:0035 01 00000000:00000000 00:00000000 00000000 1000 0 222 1\n" +
+		" 2: 0100007F:0438 00000000:0000 07 00000000:00000000 00:00000000 00000000 1000 0 333 1\n")
 	if got := occupiedSockets(data, true, map[int]bool{1080: true}); len(got) != 1 || got[0] != "12345" {
 		t.Fatal(got)
 	}
-	if got := occupiedSockets(data, false, map[int]bool{1080: true}); len(got) != 2 {
+	if got := occupiedSockets(data, false, map[int]bool{1080: true}); len(got) != 1 || got[0] != "333" {
 		t.Fatal(got)
 	}
 	if got := occupiedSockets(data, true, map[int]bool{1081: true}); len(got) != 0 {
