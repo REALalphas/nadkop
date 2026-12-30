@@ -139,3 +139,148 @@ func TestRejectInvalidXrayProfiles(t *testing.T) {
 		t.Fatal("invalid format accepted")
 	}
 }
+
+func TestXrayProfileWithLeadingBlackhole(t *testing.T) {
+	cases := []struct {
+		name              string
+		body              string
+		wantPrimary       string
+		wantDisplay       string
+		wantAuxTags       []string
+		wantDialerProxy   string
+		wantProxySettings string
+	}{
+		{
+			name: "blackhole then proxy and helper",
+			body: `{"remarks":"Leading blackhole","outbounds":[
+				{"tag":"block","protocol":"blackhole"},
+				{"tag":"proxy","protocol":"trojan","settings":{"servers":[{"address":"example.test","port":443,"password":"pw"}]},"streamSettings":{"sockopt":{"dialerProxy":"fragment"}}},
+				{"tag":"fragment","protocol":"freedom","settings":{}}
+			]}`,
+			wantPrimary:     "provider/Leading blackhole",
+			wantDisplay:     "Leading blackhole",
+			wantAuxTags:     []string{"provider/Leading blackhole · fragment"},
+			wantDialerProxy: "provider/Leading blackhole · fragment",
+		},
+		{
+			name: "blackhole then referenced freedom then proxy",
+			body: `{"remarks":"Helper before proxy","outbounds":[
+				{"tag":"block","protocol":"blackhole"},
+				{"tag":"fragment","protocol":"freedom","settings":{}},
+				{"tag":"proxy","protocol":"trojan","settings":{"servers":[{"address":"example.test","port":443,"password":"pw"}]},"streamSettings":{"sockopt":{"dialerProxy":"fragment"}}}
+			]}`,
+			wantPrimary:     "provider/Helper before proxy",
+			wantDisplay:     "Helper before proxy",
+			wantAuxTags:     []string{"provider/Helper before proxy · fragment"},
+			wantDialerProxy: "provider/Helper before proxy · fragment",
+		},
+		{
+			name: "blackhole then unreferenced freedom then proxy",
+			body: `{"remarks":"Block and direct","outbounds":[
+				{"tag":"block","protocol":"blackhole"},
+				{"tag":"direct","protocol":"freedom","settings":{}},
+				{"tag":"proxy","protocol":"socks","settings":{}}
+			]}`,
+			wantPrimary: "provider/Block and direct",
+			wantDisplay: "Block and direct",
+		},
+		{
+			name: "multiple skipped then multiple proxies with proxySettings",
+			body: `{"remarks":"Multi proxy","outbounds":[
+				{"tag":"block1","protocol":"blackhole"},
+				{"tag":"block2","protocol":"blackhole"},
+				{"tag":"direct","protocol":"freedom","settings":{}},
+				{"tag":"proxy1","protocol":"trojan","settings":{"servers":[{"address":"example.test","port":443,"password":"pw"}]},"proxySettings":{"tag":"proxy2","transportLayer":true}},
+				{"tag":"proxy2","protocol":"socks","settings":{}}
+			]}`,
+			wantPrimary:       "provider/Multi proxy",
+			wantDisplay:       "Multi proxy",
+			wantAuxTags:       []string{"provider/Multi proxy · proxy2"},
+			wantProxySettings: "provider/Multi proxy · proxy2",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			nodes, err := ParseSubscription("provider", []byte(tc.body))
+			if err != nil {
+				t.Fatalf("ParseSubscription failed: %v", err)
+			}
+			wantCount := 1 + len(tc.wantAuxTags)
+			if len(nodes) != wantCount {
+				t.Fatalf("got %d nodes, want %d", len(nodes), wantCount)
+			}
+			var primary *Node
+			var auxTags []string
+			auxSet := map[string]bool{}
+			for i := range nodes {
+				if nodes[i].auxiliary {
+					if nodes[i].displayName != "" {
+						t.Fatalf("auxiliary node %q has non-empty displayName %q", nodes[i].Tag, nodes[i].displayName)
+					}
+					auxTags = append(auxTags, nodes[i].Tag)
+					auxSet[nodes[i].Tag] = true
+					continue
+				}
+				if primary != nil {
+					t.Fatalf("expected exactly one primary node, got %q and %q", primary.Tag, nodes[i].Tag)
+				}
+				primary = &nodes[i]
+			}
+			if primary == nil {
+				t.Fatalf("no primary (non-auxiliary) node selected")
+			}
+			if primary.Tag != tc.wantPrimary || primary.displayName != tc.wantDisplay {
+				t.Fatalf("got primary tag=%q display=%q, want tag=%q display=%q",
+					primary.Tag, primary.displayName, tc.wantPrimary, tc.wantDisplay)
+			}
+			if len(auxTags) != len(tc.wantAuxTags) {
+				t.Fatalf("got auxiliary tags %q, want %q", auxTags, tc.wantAuxTags)
+			}
+			for i := range auxTags {
+				if auxTags[i] != tc.wantAuxTags[i] {
+					t.Fatalf("got auxiliary tags %q, want %q", auxTags, tc.wantAuxTags)
+				}
+			}
+			if tc.wantDialerProxy != "" {
+				var stream struct {
+					Sockopt struct {
+						DialerProxy string `json:"dialerProxy"`
+					} `json:"sockopt"`
+				}
+				if err := json.Unmarshal(primary.StreamSettings, &stream); err != nil {
+					t.Fatalf("unmarshal primary streamSettings: %v", err)
+				}
+				if stream.Sockopt.DialerProxy != tc.wantDialerProxy || !auxSet[stream.Sockopt.DialerProxy] {
+					t.Fatalf("got dialerProxy=%q (in aux=%v), want %q", stream.Sockopt.DialerProxy, auxSet[stream.Sockopt.DialerProxy], tc.wantDialerProxy)
+				}
+			}
+			if tc.wantProxySettings != "" {
+				raw, err := json.Marshal(*primary)
+				if err != nil {
+					t.Fatalf("marshal primary node: %v", err)
+				}
+				var outbound struct {
+					ProxySettings struct {
+						Tag string `json:"tag"`
+					} `json:"proxySettings"`
+				}
+				if err := json.Unmarshal(raw, &outbound); err != nil {
+					t.Fatalf("unmarshal primary node: %v", err)
+				}
+				if outbound.ProxySettings.Tag != tc.wantProxySettings || !auxSet[outbound.ProxySettings.Tag] {
+					t.Fatalf("got proxySettings.tag=%q (in aux=%v), want %q", outbound.ProxySettings.Tag, auxSet[outbound.ProxySettings.Tag], tc.wantProxySettings)
+				}
+			}
+
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			if _, imported, err := discoverSource(context.Background(), Source{URL: server.URL}, nil, server.Client().Transport, filepath.Join(t.TempDir(), "hwid"), DeviceInfo{}); err != nil || len(imported) != wantCount {
+				t.Fatalf("discoverSource failed: len=%d err=%v", len(imported), err)
+			}
+		})
+	}
+}
