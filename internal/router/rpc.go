@@ -619,7 +619,10 @@ func (b backend) prepareSteps(ctx context.Context, c core.Config, nodes []core.N
 		if _, err := run(ctx, "/usr/bin/xray", "run", "-test", "-config", filepath.Join(dir, "xray.json")); err != nil {
 			return errors.New("Xray rejected configuration; check node settings")
 		}
-		return nil
+		if planErr != nil {
+			return planErr
+		}
+		return checkListeners(ctx, plan, run)
 	}); err != nil {
 		return "", err
 	}
@@ -641,9 +644,6 @@ func (b backend) prepareSteps(ctx context.Context, c core.Config, nodes []core.N
 			if err := checkNetwork(ctx, plan, run); err != nil {
 				return err
 			}
-			if err := checkListeners(ctx, plan, run); err != nil {
-				return err
-			}
 			path, err := b.nftTransaction(ctx, dir, run)
 			if err != nil {
 				return err
@@ -657,10 +657,6 @@ func (b backend) prepareSteps(ctx context.Context, c core.Config, nodes []core.N
 		}
 	} else {
 		report.skip("nftables", "No transparent routing or Zapret")
-		plan, _ := readRuntime(dir)
-		if err := checkListeners(ctx, plan, run); err != nil {
-			return "", err
-		}
 	}
 	ok = true
 	return dir, nil
