@@ -213,10 +213,6 @@ func ReadConfig(r io.Reader) (Config, error) {
 		if utf8.RuneCountInString(r.Name) > 80 || strings.IndexFunc(r.Name, unicode.IsControl) >= 0 {
 			return c, ruleError(i, "name", "Name must be at most 80 characters without control characters.")
 		}
-		hasTransport := r.Network != "" || len(r.Ports) > 0 || len(r.ZapretL7) > 0
-		if len(r.Domains)+len(r.IPs)+len(r.Sets)+len(r.Lists) == 0 && !hasTransport {
-			return c, ruleError(i, "matchers", "No action target specified. Add a domain, IP/CIDR, set, list, or transport filter - one field is enough.")
-		}
 		if r.Network != "" {
 			network, err := normalizeNetworkSpec(r.Network)
 			if err != nil {
@@ -237,6 +233,10 @@ func ReadConfig(r io.Reader) (Config, error) {
 				return c, ruleError(i, "zapretL7", "%s", err.Error())
 			}
 			r.ZapretL7 = l7
+		}
+		hasTransport := r.Network != "" || len(r.Ports) > 0 || len(r.ZapretL7) > 0
+		if len(r.Domains)+len(r.IPs)+len(r.Sets)+len(r.Lists) == 0 && !hasTransport {
+			return c, ruleError(i, "matchers", "No action target specified. Add a domain, IP/CIDR, set, list, or transport filter - one field is enough.")
 		}
 		for j, value := range r.IPs {
 			v, err := normalizeIP(strings.TrimSpace(value))
@@ -276,8 +276,11 @@ func ReadConfig(r io.Reader) (Config, error) {
 					return c, ruleError(i, "zapretL7", "Selected L7 protocols do not match network \"%s\".", r.Network)
 				}
 			}
-			if r.Node != "" || r.NodeRef != "" || len(r.NodeRefs) > 0 || r.Selection != nil {
-				return c, ruleError(i, "action", "Selected servers are only used with the \"VPN\" action.")
+			// Dormant server bindings are intentionally preserved on non-proxy rules
+			// so toggling actions keeps the selection, but stored IDs must stay valid
+			// because SyncServers/CheckServerPrune retain every stored reference.
+			if err := validateRuleServerRefs(stored.NodeRef, stored.NodeRefs); err != nil {
+				return c, ruleError(i, "action", "%s", err.Error())
 			}
 		case "proxy":
 			selectors := 0
@@ -293,18 +296,8 @@ func ReadConfig(r io.Reader) (Config, error) {
 			if selectors != 1 {
 				return c, ruleError(i, "action", "For the \"VPN\" action, select a connection with the \"Select server\" button.")
 			}
-			if len(r.NodeRefs) > 16 {
-				return c, ruleError(i, "action", "A single rule can contain at most 16 servers.")
-			}
-			seenRefs := map[string]bool{}
-			for _, ref := range append(append([]string{}, r.NodeRefs...), r.NodeRef) {
-				if ref == "" {
-					continue
-				}
-				if !serverRefPattern.MatchString(ref) || seenRefs[ref] {
-					return c, ruleError(i, "action", "Server list contains an invalid or duplicate reference. Select servers again.")
-				}
-				seenRefs[ref] = true
+			if err := validateRuleServerRefs(r.NodeRef, r.NodeRefs); err != nil {
+				return c, ruleError(i, "action", "%s", err.Error())
 			}
 			if len(r.NodeRefs) == 1 {
 				r.NodeRef, r.NodeRefs = r.NodeRefs[0], nil
@@ -322,9 +315,8 @@ func ReadConfig(r io.Reader) (Config, error) {
 				}
 				switch r.Selection.Mode {
 				case "priority", "ping":
-					if r.Selection.URL != "" {
-						return c, ruleError(i, "selection", "A custom URL can only be used in \"URL test\" mode.")
-					}
+					// Dormant selection.url is intentionally preserved across mode switches
+					// and stripped by Rule.Active(); only "url" mode validates and uses it.
 				case "url":
 					if r.Selection.URL == "" {
 						r.Selection.URL = DefaultProbeURL
@@ -336,8 +328,6 @@ func ReadConfig(r io.Reader) (Config, error) {
 				default:
 					return c, ruleError(i, "selection", "Select a server probing method.")
 				}
-			} else {
-				r.Selection = nil
 			}
 
 		default:
@@ -630,6 +620,42 @@ func deriveNetworkFromZapretL7(l7 []string) string {
 	}
 }
 
+// resolveInlineZapretL7 computes the effective inline network, whether inline
+// rule emission is skipped (deferred to trailing fallback), and whether a rule
+// compiles to a pure-L4 barrier. Both compileRoutingPlan and shadowing analysis
+// share this helper so their rules stay in sync.
+func resolveInlineZapretL7(r Rule, hasDomains, hasIPs bool) (network string, skipInline, pureL4 bool) {
+	network = r.Network
+	if hasDomains || hasIPs || len(r.Domains) > 0 || len(r.IPs) > 0 || len(r.Sets) > 0 || len(r.Lists) > 0 {
+		return network, false, false
+	}
+	if r.Action == "zapret" && len(r.ZapretL7) > 0 {
+		allowTCP := r.Network == "" || strings.Contains(r.Network, "tcp")
+		hasDomainBearingTCP := false
+		for _, proto := range r.ZapretL7 {
+			if allowedZapretL7[proto] == "tcp" && !domainlessZapretL7[proto] {
+				hasDomainBearingTCP = true
+				break
+			}
+		}
+		dlTCP, dlUDP := domainlessL7Protocols(r.ZapretL7, r.Network)
+		if len(dlTCP) > 0 || len(dlUDP) > 0 {
+			// Defer domainless TCP/UDP to the trailing fallback so it never
+			// hijacks later VPN/block rules or creates an L4 barrier. Keep
+			// explicit domain-bearing TCP inline if present.
+			if allowTCP && hasDomainBearingTCP {
+				network = "tcp"
+			} else {
+				return "", true, false
+			}
+		} else if network == "" {
+			network = deriveNetworkFromZapretL7(r.ZapretL7)
+		}
+	}
+	port := strings.Join(r.Ports, ",")
+	return network, false, network != "" || port != ""
+}
+
 func isZapretUDPOnlyRule(r Rule) bool {
 	if len(r.Domains)+len(r.IPs)+len(r.Sets)+len(r.Lists) > 0 {
 		return false
@@ -720,6 +746,25 @@ func normalizeDomain(raw string) (string, bool) {
 		return original, false
 	}
 	return domain, true
+}
+
+func validateRuleServerRefs(nodeRef string, nodeRefs []string) error {
+	if len(nodeRefs) > 16 {
+		return errors.New("A single rule can contain at most 16 servers.")
+	}
+	seenRefs := map[string]bool{}
+	for _, ref := range nodeRefs {
+		if !serverRefPattern.MatchString(ref) || seenRefs[ref] {
+			return errors.New("Server list contains an invalid or duplicate reference. Select servers again.")
+		}
+		seenRefs[ref] = true
+	}
+	if nodeRef != "" {
+		if !serverRefPattern.MatchString(nodeRef) || seenRefs[nodeRef] {
+			return errors.New("Server list contains an invalid or duplicate reference. Select servers again.")
+		}
+	}
+	return nil
 }
 
 func validDomain(s string) bool {

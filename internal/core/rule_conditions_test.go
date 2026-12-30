@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -117,5 +118,61 @@ func TestInactiveZapretStrategyIsRetainedNotUsed(t *testing.T) {
 	data, _ := json.Marshal(c)
 	if _, err = ReadConfig(bytes.NewReader(data)); err == nil {
 		t.Fatal("active invalid Zapret strategy accepted")
+	}
+}
+
+func TestReadConfigRejectsInvalidDormantAndEmptyServerRefs(t *testing.T) {
+	id := "srv_" + strings.Repeat("1", 32)
+	id2 := "srv_" + strings.Repeat("2", 32)
+	tooMany := make([]string, 17)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("srv_%032x", i+1)
+	}
+	tooManyJSON, _ := json.Marshal(tooMany)
+
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"dormant-invalid-nodeRef", `{"rules":[{"domains":["a.test"],"action":"direct","nodeRef":"not-a-server-id"}]}`},
+		{"dormant-invalid-nodeRefs", `{"rules":[{"domains":["a.test"],"action":"block","nodeRefs":["` + id + `","bad"]}]}`},
+		{"dormant-empty-nodeRefs-item", `{"rules":[{"domains":["a.test"],"action":"zapret","nodeRefs":["` + id + `",""]}]}`},
+		{"dormant-duplicate-nodeRefs", `{"rules":[{"domains":["a.test"],"action":"direct","nodeRefs":["` + id + `","` + id + `"]}]}`},
+		{"dormant-duplicate-across-nodeRef-and-nodeRefs", `{"rules":[{"domains":["a.test"],"action":"direct","nodeRef":"` + id + `","nodeRefs":["` + id + `","` + id2 + `"]}]}`},
+		{"dormant-too-many-nodeRefs", `{"rules":[{"domains":["a.test"],"action":"direct","nodeRefs":` + string(tooManyJSON) + `}]}`},
+		{"active-empty-nodeRefs-item", `{"rules":[{"domains":["a.test"],"action":"proxy","nodeRefs":["` + id + `",""]}]}`},
+		{"active-only-empty-nodeRefs-item", `{"rules":[{"domains":["a.test"],"action":"proxy","nodeRefs":[""]}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ReadConfig(strings.NewReader(tc.raw)); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.raw)
+			}
+		})
+	}
+}
+
+func TestReadConfigPreservesValidDormantServerRefsAndInactiveSelectionURL(t *testing.T) {
+	id := "srv_" + strings.Repeat("1", 32)
+	id2 := "srv_" + strings.Repeat("2", 32)
+	raw := `{"rules":[` +
+		`{"domains":["a.test"],"action":"direct","nodeRefs":["` + id + `","` + id2 + `"],"selection":{"mode":"url","url":"invalid-dormant-url"}},` +
+		`{"domains":["b.test"],"action":"proxy","nodeRefs":["` + id + `","` + id2 + `"],"selection":{"mode":"ping","url":"invalid-dormant-url"}}` +
+		`]}`
+	c, err := ReadConfig(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Rules[0].NodeRefs) != 2 || c.Rules[0].Selection == nil || c.Rules[0].Selection.URL != "invalid-dormant-url" {
+		t.Fatalf("non-proxy dormant fields lost: %+v", c.Rules[0])
+	}
+	if c.Rules[0].Active().Selection != nil || len(c.Rules[0].Active().NodeRefs) != 0 {
+		t.Fatalf("non-proxy dormant fields leaked into Active(): %+v", c.Rules[0].Active())
+	}
+	if c.Rules[1].Selection == nil || c.Rules[1].Selection.URL != "invalid-dormant-url" {
+		t.Fatalf("ping dormant URL lost: %+v", c.Rules[1])
+	}
+	if c.Rules[1].Active().Selection == nil || c.Rules[1].Active().Selection.URL != "" {
+		t.Fatalf("ping dormant URL leaked into Active(): %+v", c.Rules[1].Active())
 	}
 }

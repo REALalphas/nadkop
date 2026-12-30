@@ -480,3 +480,254 @@ func TestTraceZapretL7TrailingFallbackAndScopedHostlist(t *testing.T) {
 		t.Fatalf("expected default direct for unrelated TCP, got %+v", otherTCP)
 	}
 }
+
+func TestTraceUnexpandedSetsDoNotBecomePureL4Wildcard(t *testing.T) {
+	missingGeo := filepath.Join(t.TempDir(), "missing-geodata")
+	missingLists := filepath.Join(t.TempDir(), "missing-lists")
+	node := Node{Tag: "sub/vpn", Protocol: "freedom"}
+
+	t.Run("proxy-block-direct-zapret-with-ports-and-network", func(t *testing.T) {
+		cfg := Config{
+			Default:      "direct",
+			WANInterface: "eth0",
+			ZapretArgs:   []string{"--filter-tcp=80,443", "--dpi-desync=multidisorder"},
+			Rules: []Rule{
+				{Name: "GeoProxy", Sets: []string{"geosite:example"}, Ports: []string{"443"}, Action: "proxy", Node: "sub/vpn"},
+				{Name: "GeoBlock", Sets: []string{"geoip:blocked"}, Network: "udp", Ports: []string{"5353"}, Action: "block"},
+				{Name: "GeoZapret", Sets: []string{"geosite:dpi"}, Ports: []string{"8443"}, Action: "zapret"},
+				{Name: "GeoZapretTLS", Sets: []string{"geosite:tls"}, Ports: []string{"9443"}, ZapretL7: []string{"tls"}, Action: "zapret"},
+				{Name: "GeoIPZapretDiscord", Sets: []string{"geoip:discord"}, Ports: []string{"50000-50100"}, ZapretL7: []string{"discord"}, Action: "zapret"},
+				{Name: "MixedZapretDiscord", Sets: []string{"mixed:voice"}, Ports: []string{"50200-50300"}, ZapretL7: []string{"discord"}, Action: "zapret"},
+				{Name: "MissingIPListZapret", Lists: []string{"missing_ips"}, Ports: []string{"50400-50500"}, ZapretL7: []string{"discord"}, Action: "zapret"},
+			},
+			Lists: []RuleList{
+				{Name: "missing_ips", URL: "https://example.com/ips.txt", Kind: "ips"},
+			},
+		}
+
+		reqs := []TraceRequest{
+			{Target: "unrelated.example", Network: "tcp", Port: 443},
+			{Target: "198.51.100.10", Network: "udp", Port: 5353},
+			{Target: "unrelated.example", Network: "tcp", Port: 8443},
+			{Target: "unrelated.example", Network: "tcp", Port: 9443, Protocol: "tls"},
+			{Target: "198.51.100.20", Network: "udp", Port: 50010, Protocol: "discord"},
+			{Target: "198.51.100.21", Network: "udp", Port: 50210, Protocol: "discord"},
+			{Target: "198.51.100.22", Network: "udp", Port: 50410, Protocol: "discord"},
+		}
+		for _, req := range reqs {
+			res, err := TraceWithAssets(cfg, []Node{node}, nil, missingGeo, missingLists, req)
+			if err != nil {
+				t.Fatalf("%+v: unexpected error: %v", req, err)
+			}
+			if res.Matched || res.Action != "direct" || res.Reason != "default" {
+				t.Fatalf("%+v: unexpanded set/list matched unrelated traffic as %+v", req, res)
+			}
+			notes := strings.Join(res.Notes, "\n")
+			if !strings.Contains(notes, "Geodatabase is not loaded") {
+				t.Fatalf("%+v: expected missing geodatabase note, got %q", req, notes)
+			}
+		}
+
+		plan, err := compileRoutingPlan(cfg, missingGeo, missingLists, func(r Rule, _ int) (string, string, string, error) {
+			if r.Action == "zapret" {
+				return "outboundTag", "__nadkop:zapret", "", nil
+			}
+			if r.Action == "proxy" {
+				return "outboundTag", r.Node, "", nil
+			}
+			return "outboundTag", r.Action, "", nil
+		}, true)
+		if err != nil {
+			t.Fatalf("compileRoutingPlan failed: %v", err)
+		}
+		if len(plan.rules) != 0 || len(plan.trailingRules) != 0 {
+			t.Fatalf("expected no compiled inline or trailing rules for unexpanded assets, got rules=%v trailing=%v", plan.rules, plan.trailingRules)
+		}
+		if plan.zapretEnabled || len(plan.profilePorts) != 0 {
+			t.Fatalf("expected no nfqws profiles or profilePorts for unexpanded assets, got zapretEnabled=%v profilePorts=%v args=%v", plan.zapretEnabled, plan.profilePorts, plan.nfqwsArgs)
+		}
+	})
+
+	t.Run("unexpanded-set-does-not-create-l4-barrier", func(t *testing.T) {
+		cfg := Config{
+			Default:      "direct",
+			WANInterface: "eth0",
+			Rules: []Rule{
+				{Name: "EarlyIP", IPs: []string{"203.0.113.0/24"}, Action: "direct"},
+				{Name: "UnexpandedGeoSet", Sets: []string{"geoip:ru"}, Network: "tcp", Ports: []string{"443"}, Action: "direct"},
+				{Name: "UnexpandedGeoZapretTLS", Sets: []string{"geosite:tls"}, Ports: []string{"443"}, ZapretL7: []string{"tls"}, Action: "zapret"},
+				{Name: "LaterVPN", Domains: []string{"vpn.example"}, Action: "proxy", Node: "sub/vpn"},
+			},
+		}
+
+		res, err := TraceWithAssets(cfg, []Node{node}, nil, missingGeo, missingLists, TraceRequest{Target: "vpn.example", Network: "tcp", Port: 443})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !res.Matched || !res.Hoisted || res.Action != "proxy" || res.RuleIndex != 3 || res.OutboundTag != "sub/vpn" {
+			t.Fatalf("expected later proxy domain rule to hoist past unexpanded set rules, got %+v", res)
+		}
+	})
+
+	t.Run("geosite-with-domainless-l7-is-not-pure-l4-barrier", func(t *testing.T) {
+		cfg := Config{
+			Default:      "direct",
+			WANInterface: "eth0",
+			Rules: []Rule{
+				{Name: "EarlyIP", IPs: []string{"203.0.113.0/24"}, Action: "direct"},
+				{Name: "GeoSiteDiscord", Sets: []string{"geosite:discord"}, Ports: []string{"50000-50100"}, ZapretL7: []string{"discord"}, Action: "zapret"},
+				{Name: "LaterVPN", Domains: []string{"vpn.example"}, Action: "proxy", Node: "sub/vpn"},
+			},
+		}
+
+		vpnRes, err := TraceWithAssets(cfg, []Node{node}, nil, missingGeo, missingLists, TraceRequest{Target: "vpn.example", Network: "udp", Port: 50010, Protocol: "discord"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !vpnRes.Matched || !vpnRes.Hoisted || vpnRes.Action != "proxy" || vpnRes.RuleIndex != 2 {
+			t.Fatalf("expected later VPN rule to hoist and not be hijacked as pure-L4, got %+v", vpnRes)
+		}
+
+		voiceRes, err := TraceWithAssets(cfg, []Node{node}, nil, missingGeo, missingLists, TraceRequest{Target: "198.51.100.30", Network: "udp", Port: 50010, Protocol: "discord"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if voiceRes.Action != "zapret" || !strings.HasPrefix(voiceRes.Reason, "zapret L7 fallback") {
+			t.Fatalf("expected domain-only geosite + domainless L7 to still use trailing fallback (not pure-L4), got %+v", voiceRes)
+		}
+	})
+
+	resolve := func(r Rule, _ int) (string, string, string, error) {
+		if r.Action == "zapret" {
+			return "outboundTag", "__nadkop:zapret", "", nil
+		}
+		if r.Action == "proxy" {
+			return "outboundTag", r.Node, "", nil
+		}
+		return "outboundTag", r.Action, "", nil
+	}
+
+	t.Run("unknown-and-untyped-lists-do-not-leak-trailing-udp-wildcard", func(t *testing.T) {
+		cfg := Config{
+			Default:      "direct",
+			WANInterface: "eth0",
+			Rules: []Rule{
+				{Name: "UnknownListZapret", Lists: []string{"unknown_list"}, Ports: []string{"50400-50500"}, ZapretL7: []string{"discord"}, Action: "zapret"},
+				{Name: "UntypedListZapret", Lists: []string{"untyped_list"}, Ports: []string{"50600-50700"}, ZapretL7: []string{"discord"}, Action: "zapret"},
+			},
+			Lists: []RuleList{
+				{Name: "untyped_list", URL: "https://example.com/list.txt", Kind: ""},
+			},
+		}
+
+		plan, err := compileRoutingPlan(cfg, missingGeo, missingLists, resolve, true)
+		if err != nil {
+			t.Fatalf("compileRoutingPlan failed: %v", err)
+		}
+		if len(plan.rules) != 0 || len(plan.trailingRules) != 0 {
+			t.Fatalf("expected no inline or trailing rules for unknown/untyped lists, got rules=%v trailing=%v", plan.rules, plan.trailingRules)
+		}
+		if plan.zapretEnabled || len(plan.profilePorts) != 0 {
+			t.Fatalf("expected no nfqws profiles or profilePorts for unknown/untyped lists, got zapretEnabled=%v profilePorts=%v args=%v", plan.zapretEnabled, plan.profilePorts, plan.nfqwsArgs)
+		}
+
+		for _, port := range []int{50450, 50650} {
+			res, err := TraceWithAssets(cfg, []Node{node}, nil, missingGeo, missingLists, TraceRequest{Target: "198.51.100.40", Network: "udp", Port: port, Protocol: "discord"})
+			if err != nil {
+				t.Fatalf("port %d: unexpected error: %v", port, err)
+			}
+			if res.Matched || res.Action != "direct" || res.Reason != "default" {
+				t.Fatalf("port %d: unknown/untyped list matched unrelated traffic as %+v", port, res)
+			}
+		}
+	})
+
+	t.Run("invalid-unknown-blank-sets-do-not-leak-trailing-udp-wildcard", func(t *testing.T) {
+		cfg := Config{
+			Default:      "direct",
+			WANInterface: "eth0",
+			Rules: []Rule{
+				{Name: "BogusSetZapret", Sets: []string{"bogus:foo"}, Ports: []string{"50400-50500"}, ZapretL7: []string{"discord"}, Action: "zapret"},
+				{Name: "BlankSetZapret", Sets: []string{"  "}, Ports: []string{"50600-50700"}, ZapretL7: []string{"discord"}, Action: "zapret"},
+			},
+		}
+
+		plan, err := compileRoutingPlan(cfg, missingGeo, missingLists, resolve, true)
+		if err != nil {
+			t.Fatalf("compileRoutingPlan failed: %v", err)
+		}
+		if len(plan.rules) != 0 || len(plan.trailingRules) != 0 {
+			t.Fatalf("expected no inline or trailing rules for bogus/blank sets, got rules=%v trailing=%v", plan.rules, plan.trailingRules)
+		}
+		if plan.zapretEnabled || len(plan.profilePorts) != 0 {
+			t.Fatalf("expected no nfqws profiles or profilePorts for bogus/blank sets, got zapretEnabled=%v profilePorts=%v args=%v", plan.zapretEnabled, plan.profilePorts, plan.nfqwsArgs)
+		}
+
+		for _, port := range []int{50450, 50650} {
+			res, err := TraceWithAssets(cfg, []Node{node}, nil, missingGeo, missingLists, TraceRequest{Target: "198.51.100.41", Network: "udp", Port: port, Protocol: "discord"})
+			if err != nil {
+				t.Fatalf("port %d: unexpected error: %v", port, err)
+			}
+			if res.Matched || res.Action != "direct" || res.Reason != "default" {
+				t.Fatalf("port %d: bogus/blank set matched unrelated traffic as %+v", port, res)
+			}
+		}
+	})
+
+	t.Run("geosite-mixed-l7-omits-unscoped-domain-bearing-profiles", func(t *testing.T) {
+		cfg := Config{
+			Default:      "direct",
+			WANInterface: "eth0",
+			Rules: []Rule{
+				{Name: "GeoSiteMixed", Sets: []string{"geosite:discord"}, Ports: []string{"443"}, ZapretL7: []string{"tls", "quic", "discord"}, Action: "zapret"},
+			},
+		}
+
+		plan, err := compileRoutingPlan(cfg, missingGeo, missingLists, resolve, true)
+		if err != nil {
+			t.Fatalf("compileRoutingPlan failed: %v", err)
+		}
+		joinedArgs := strings.Join(plan.nfqwsArgs, " ")
+		if strings.Contains(joinedArgs, "tls") || strings.Contains(joinedArgs, "quic") {
+			t.Fatalf("expected no unscoped tls/quic L7 profiles in nfqwsArgs, got %v", plan.nfqwsArgs)
+		}
+		if !strings.Contains(joinedArgs, "--filter-udp=443 --filter-l7=discord") {
+			t.Fatalf("expected UDP discord profile in nfqwsArgs, got %v", plan.nfqwsArgs)
+		}
+		if len(plan.profilePorts["tcp"]) != 0 {
+			t.Fatalf("expected empty profilePorts[tcp], got %v", plan.profilePorts["tcp"])
+		}
+		if len(plan.profilePorts["udp"]) != 1 || plan.profilePorts["udp"][0] != "443" {
+			t.Fatalf("expected profilePorts[udp]=[443], got %v", plan.profilePorts["udp"])
+		}
+	})
+
+	t.Run("compileRoutingPlan-respects-inactive-conditions-for-pure-l4", func(t *testing.T) {
+		transportOn := true
+		cfg := Config{
+			Default:      "direct",
+			WANInterface: "eth0",
+			Rules: []Rule{
+				{
+					Name:       "StaleSetsInactive",
+					Sets:       []string{"geosite:missing"},
+					Network:    "udp",
+					Ports:      []string{"5353"},
+					Action:     "block",
+					Conditions: &RuleConditions{Sets: false, Transport: &transportOn},
+				},
+			},
+		}
+
+		plan, err := compileRoutingPlan(cfg, missingGeo, missingLists, resolve, false)
+		if err != nil {
+			t.Fatalf("compileRoutingPlan failed: %v", err)
+		}
+		if len(plan.rules) != 1 || len(plan.ruleMeta) != 1 || plan.ruleMeta[0].kind != "l4" {
+			t.Fatalf("expected single pure-L4 compiled rule when Conditions.Sets is false, got rules=%v meta=%+v", plan.rules, plan.ruleMeta)
+		}
+		if plan.ruleMeta[0].network != "udp" || plan.ruleMeta[0].port != "5353" {
+			t.Fatalf("expected udp/5353 pure-L4 metadata, got %+v", plan.ruleMeta[0])
+		}
+	})
+}

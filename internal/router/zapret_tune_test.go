@@ -741,3 +741,173 @@ func TestTuneFailedStartRemovesUnstartedJob(t *testing.T) {
 		})
 	}
 }
+
+func TestTuneSearchWithControl(t *testing.T) {
+	firstID := tuneStrategies()[0].ID
+	secondID := tuneStrategies()[1].ID
+	cases := []struct {
+		name                         string
+		outcome, winner, msgContains string
+		wantErr                      string
+		wantBegins, wantControls     int
+		wantEnds, wantResults        int
+		failRecheck1At               int
+		failEndAt                    int
+		setup                        func(host, protocol, stage, strategy string, round int, candidate bool) (ok, queued bool, code string)
+	}{
+		{
+			name: "confirmed with queued control rechecks", outcome: "completed", winner: firstID,
+			wantBegins: 2, wantControls: 3, wantEnds: 3, wantResults: 20,
+			setup: func(host, _, _, _ string, _ int, candidate bool) (bool, bool, string) {
+				return candidate || host == "two.example", true, ""
+			},
+		},
+		{
+			name: "first strategy fails round 1 then second succeeds", outcome: "completed", winner: secondID,
+			wantBegins: 3, wantControls: 3, wantEnds: 4, wantResults: 24,
+			setup: func(host, _, _, strategy string, round int, candidate bool) (bool, bool, string) {
+				if candidate && strategy == firstID && round == 1 {
+					return false, true, ""
+				}
+				return candidate || host == "two.example", true, ""
+			},
+		},
+		{
+			name: "no strategy passes round 1", outcome: "no_strategy",
+			wantBegins: 4, wantControls: 1, wantEnds: 5, wantResults: 20,
+			setup: func(host, _, _, _ string, _ int, candidate bool) (bool, bool, string) {
+				return !candidate && host == "two.example", true, ""
+			},
+		},
+		{
+			name: "baseline already accessible", outcome: "unneeded",
+			wantBegins: 0, wantControls: 1, wantEnds: 1, wantResults: 4,
+			setup: func(_, _, _, _ string, _ int, _ bool) (bool, bool, string) {
+				return true, true, ""
+			},
+		},
+		{
+			name: "baseline not queued", outcome: "inconclusive", msgContains: "control probes did not pass",
+			wantBegins: 0, wantControls: 1, wantEnds: 1, wantResults: 4,
+			setup: func(host, _, stage, _ string, round int, _ bool) (bool, bool, string) {
+				return false, !(stage == "baseline" && round == 1 && host == "one.example"), ""
+			},
+		},
+		{
+			name: "baseline recheck 1 not queued", outcome: "inconclusive", msgContains: "control recheck did not pass",
+			wantBegins: 1, wantControls: 2, wantEnds: 2, wantResults: 12,
+			setup: func(host, protocol, stage, _ string, round int, candidate bool) (bool, bool, string) {
+				queued := !(stage == "baseline_recheck" && round == 1 && host == "one.example" && protocol == "https")
+				return candidate || host == "two.example", queued, ""
+			},
+		},
+		{
+			name: "baseline recheck 1 not queued on second strategy", outcome: "inconclusive", msgContains: "control recheck did not pass",
+			wantBegins: 3, wantControls: 3, wantEnds: 3, wantResults: 24,
+			failRecheck1At: 5,
+			setup: func(host, _, _, strategy string, round int, candidate bool) (bool, bool, string) {
+				if candidate && strategy == firstID && round == 2 {
+					return false, true, ""
+				}
+				return candidate || host == "two.example", true, ""
+			},
+		},
+		{
+			name: "baseline recheck 2 not queued", outcome: "inconclusive", msgContains: "final control recheck did not pass",
+			wantBegins: 2, wantControls: 3, wantEnds: 3, wantResults: 20,
+			setup: func(host, protocol, stage, _ string, round int, candidate bool) (bool, bool, string) {
+				queued := !(stage == "baseline_recheck" && round == 2 && host == "two.example" && protocol == "https")
+				return candidate || host == "two.example", queued, ""
+			},
+		},
+		{
+			name: "baseline recheck 1 not queued surfaces end error", wantErr: "stop failed",
+			wantBegins: 1, wantControls: 2, wantEnds: 2, wantResults: 12, failEndAt: 2,
+			setup: func(host, protocol, stage, _ string, round int, candidate bool) (bool, bool, string) {
+				queued := !(stage == "baseline_recheck" && round == 1 && host == "one.example" && protocol == "http")
+				return candidate || host == "two.example", queued, ""
+			},
+		},
+		{
+			name: "unstable control recheck", outcome: "inconclusive", msgContains: "Access without a strategy changed",
+			wantBegins: 2, wantControls: 3, wantEnds: 3, wantResults: 20,
+			setup: func(host, protocol, stage, _ string, round int, candidate bool) (bool, bool, string) {
+				ok := candidate || host == "two.example"
+				if stage == "baseline_recheck" && round == 1 && host == "one.example" && protocol == "http" {
+					ok = true
+				}
+				return ok, true, ""
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, j := newTuneFixture(t)
+			begins, controls, ends, persist, recheck1Calls := 0, 0, 0, 0, 0
+			mode := ""
+			err := searchTune(context.Background(), &j, tuneSearchOps{
+				begin: func(context.Context, tuneStrategy) error {
+					begins++
+					mode = "candidate"
+					return nil
+				},
+				control: func(context.Context) error {
+					controls++
+					mode = "control"
+					return nil
+				},
+				end: func() error {
+					ends++
+					mode = ""
+					if tc.failEndAt > 0 && ends == tc.failEndAt {
+						return errors.New("stop failed")
+					}
+					return nil
+				},
+				persist: func() error {
+					persist++
+					return nil
+				},
+				probe: func(_ context.Context, host, protocol, stage, strategy string, round int, candidate bool) tuneProbe {
+					wantMode := "control"
+					if candidate {
+						wantMode = "candidate"
+					}
+					if mode != wantMode {
+						t.Errorf("probe %s/%s stage=%s round=%d ran in mode %q, want %q", host, protocol, stage, round, mode, wantMode)
+					}
+					ok, queued, code := tc.setup(host, protocol, stage, strategy, round, candidate)
+					if stage == "baseline_recheck" && round == 1 {
+						recheck1Calls++
+						if tc.failRecheck1At > 0 && recheck1Calls == tc.failRecheck1At {
+							queued = false
+						}
+					}
+					return tuneProbe{Host: host, Protocol: protocol, Stage: stage, Strategy: strategy, Round: round, OK: ok, Queued: queued, Code: code}
+				},
+			})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("got err=%v, want containing %q", err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if j.Outcome != tc.outcome || j.Winner != tc.winner {
+				t.Fatalf("outcome=%q winner=%q, want outcome=%q winner=%q (msg=%q)", j.Outcome, j.Winner, tc.outcome, tc.winner, j.Message)
+			}
+			if tc.msgContains != "" && !strings.Contains(j.Message, tc.msgContains) {
+				t.Fatalf("message=%q does not contain %q", j.Message, tc.msgContains)
+			}
+			if begins != tc.wantBegins || controls != tc.wantControls || ends != tc.wantEnds {
+				t.Fatalf("begins/controls/ends=%d/%d/%d, want %d/%d/%d", begins, controls, ends, tc.wantBegins, tc.wantControls, tc.wantEnds)
+			}
+			if mode != "" {
+				t.Fatalf("engine left running in mode %q", mode)
+			}
+			if len(j.Results) != tc.wantResults || persist != tc.wantResults || j.Completed != tc.wantResults {
+				t.Fatalf("results/persist/completed=%d/%d/%d, want %d", len(j.Results), persist, j.Completed, tc.wantResults)
+			}
+		})
+	}
+}

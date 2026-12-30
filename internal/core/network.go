@@ -685,6 +685,26 @@ func portFilter(value, protocol string) (string, error) {
 	return protocol + " dport " + operator + "{ " + strings.Join(parts, ", ") + " }", nil
 }
 
+func ensureSockopt(m map[string]any) {
+	found := false
+	var nilKeys []string
+	for k, v := range m {
+		if strings.EqualFold(k, "sockopt") {
+			found = true
+			if v == nil {
+				nilKeys = append(nilKeys, k)
+			}
+		}
+	}
+	if !found {
+		m["sockopt"] = map[string]any{}
+		return
+	}
+	for _, k := range nilKeys {
+		m[k] = map[string]any{}
+	}
+}
+
 func markOutbound(n Node, mark uint32) (Node, error) {
 	var stream map[string]any
 	if len(n.StreamSettings) > 0 && json.Unmarshal(n.StreamSettings, &stream) != nil {
@@ -693,15 +713,18 @@ func markOutbound(n Node, mark uint32) (Node, error) {
 	if stream == nil {
 		stream = map[string]any{}
 	}
-	if stream["sockopt"] == nil {
-		stream["sockopt"] = map[string]any{}
-	}
+	ensureSockopt(stream)
 	var walk func(any) error
 	walk = func(value any) error {
 		switch value := value.(type) {
 		case map[string]any:
 			for key, child := range value {
-				if key == "sockopt" {
+				if strings.EqualFold(key, "downloadSettings") {
+					if ds, ok := child.(map[string]any); ok {
+						ensureSockopt(ds)
+					}
+				}
+				if strings.EqualFold(key, "sockopt") {
 					sockopt, ok := child.(map[string]any)
 					if !ok {
 						return fmt.Errorf("invalid outbound socket settings")

@@ -921,8 +921,11 @@ return view.extend({
    });
   }
   function probeKey(rule) { return JSON.stringify([ruleRefs(rule),(rule.selection || {}).mode || 'priority',(rule.selection || {}).url || '']); }
+  function isProbeBusy(message) {
+   return /\bprobe\s+(?:is\s+)?already running\b/i.test(String(message || ''));
+  }
   function probeErrorText(message) {
-   if(/Probe already running/.test(message))return 'Probe busy';
+   if(isProbeBusy(message))return 'Probe busy';
    if(/load servers/.test(message))return 'Subscription unavailable';
    if(/timeout|timed out|expired/i.test(message))return 'Probe timed out';
    if(/Xray/.test(message))return 'Xray launch error';
@@ -972,7 +975,7 @@ return view.extend({
      if(!result.results)throw new Error('No response from the router');return result;
     }).catch(function(err){
      var message=err.message||String(err);
-     if(attempt<8&&/Probe already running/.test(message)||attempt<1&&/load servers|timeout|timed out|expired/i.test(message))
+     if(attempt<8&&isProbeBusy(message)||attempt<1&&/load servers|timeout|timed out|expired/i.test(message))
       return new Promise(function(resolve){setTimeout(resolve,Math.min(4000,1000*(attempt+1)));}).then(function(){return requestBatch(refs,attempt+1);});
      throw err;
     });
@@ -1188,7 +1191,7 @@ return view.extend({
       return result;
      }).catch(function(err) {
       var msg = (err && err.message) || String(err);
-      if (attempt < 5 && /already running/i.test(msg)) {
+      if (attempt < 5 && isProbeBusy(msg)) {
        return new Promise(function(resolve) { setTimeout(resolve, 1000 * (attempt + 1)); }).then(function() { return requestBatch(batchRefs, attempt + 1); });
       }
       throw err;
@@ -1241,7 +1244,7 @@ return view.extend({
   }
   function isZapretUDPOnlyRule(rule) {
    var conditions = ruleMatchers(rule);
-   if (['domains','ips','sets'].some(function(key){return conditions[key]&&(rule[key]||[]).length;})) return false;
+   if (['domains','ips','sets','lists'].some(function(key){return conditions[key]&&(rule[key]||[]).length;})) return false;
    if (!conditions.transport) return false;
    if (rule.network === 'udp') return true;
    if (!rule.network && (rule.zapretL7 || []).length) return rule.zapretL7.every(function(p){return !!zapretL7UDPOnly[p];});
@@ -1834,7 +1837,7 @@ return view.extend({
     field('Geodatabase update interval, hours',input(settings.intervalHours||0,function(value){config.geodata=config.geodata||{};config.geodata.intervalHours=Number(value);changed();},'number'),'0 — default (24 hours); 1 to 168 — custom interval.'),
     field('Geosite URL',siteInput),
     field('GeoIP URL',ipInput),
-    button('Update databases',function(){return task(function(){return checked(api.updategeo(config.geodata||{})).then(function(value){geoCatalogue=value;renderGeoSettings(value);});});})
+    button('Update databases',function(){return task(function(){return checked(api.updategeo(config.geodata||{})).then(function(value){geoCatalogue=value;renderGeoSettings(value);paintActionCompatibility();if(validationAttempted)paintRuleErrors();});});})
    ].filter(Boolean);
    domReplace(geoSettingsBox,children);
   }

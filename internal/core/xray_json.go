@@ -43,6 +43,11 @@ func (n *Node) UnmarshalJSON(data []byte) error {
 	for _, key := range locationKeys {
 		delete(fields, key)
 	}
+	for key := range fields {
+		if strings.EqualFold(key, "location") {
+			delete(fields, key)
+		}
+	}
 	clean, err := json.Marshal(fields)
 	if err != nil {
 		return err
@@ -51,8 +56,13 @@ func (n *Node) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(clean, &decoded); err != nil {
 		return err
 	}
-	for _, key := range []string{"tag", "protocol", "settings", "streamSettings"} {
-		delete(fields, key)
+	for key := range fields {
+		for _, known := range []string{"tag", "protocol", "settings", "streamSettings"} {
+			if strings.EqualFold(key, known) {
+				delete(fields, key)
+				break
+			}
+		}
 	}
 	*n = Node(decoded)
 	n.Location, n.extra = location, fields
@@ -154,9 +164,13 @@ func profileOutbounds(out []Node, remarks string, index, count int, used map[str
 		_, err := transformOutbound(n, func(ref string) (string, error) { return ref, visit(ref) })
 		return err
 	}
+	primary := -1
 	for i, n := range out {
 		if n.Protocol == "blackhole" || (n.Protocol == "freedom" && i != 0) {
 			continue
+		}
+		if primary == -1 {
+			primary = i
 		}
 		if err := visit(n.Tag); err != nil {
 			return nil, err
@@ -177,7 +191,7 @@ func profileOutbounds(out []Node, remarks string, index, count int, used map[str
 		base := cleanProfileTag(n.Tag)
 		if label != "" {
 			base = label
-			if i != 0 {
+			if i != primary {
 				base += " · " + cleanProfileTag(n.Tag)
 			}
 		}
@@ -196,8 +210,8 @@ func profileOutbounds(out []Node, remarks string, index, count int, used map[str
 		if err != nil {
 			return nil, err
 		}
-		n.auxiliary = i != 0
-		if i == 0 && strings.TrimSpace(remarks) != "" {
+		n.auxiliary = i != primary
+		if i == primary && strings.TrimSpace(remarks) != "" {
 			n.displayName = strings.TrimSpace(remarks)
 		}
 		result = append(result, n)

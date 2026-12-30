@@ -132,11 +132,6 @@ func searchTune(ctx context.Context, j *tuneJob, ops tuneSearchOps) error {
 			_ = ops.end()
 			return err
 		}
-		if ops.control != nil && !tuneStageQueued(j, "baseline_recheck", 1) {
-			_ = ops.end()
-			j.Outcome, j.Message = "inconclusive", "The control recheck did not pass through the temporary NFQUEUE. The comparison is invalid; repeat tuning."
-			return nil
-		}
 		if !all(good) {
 			if err := ops.end(); err != nil {
 				return err
@@ -148,6 +143,13 @@ func searchTune(ctx context.Context, j *tuneJob, ops tuneSearchOps) error {
 		if err != nil {
 			_ = ops.end()
 			return err
+		}
+		if ops.control != nil && !tuneStageQueued(j, "baseline_recheck", 1) {
+			if err := ops.end(); err != nil {
+				return err
+			}
+			j.Outcome, j.Message = "inconclusive", "The control recheck did not pass through the temporary NFQUEUE. The comparison is invalid; repeat tuning."
+			return nil
 		}
 		if err := ops.begin(ctx, strategy); err != nil {
 			return err

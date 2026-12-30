@@ -77,6 +77,7 @@ type compiledRoutingPlan struct {
 type refResolver func(r Rule, ruleIndex int) (key, target, nodeRef string, err error)
 
 func compileRoutingPlan(c Config, geoPath, listsPath string, resolve refResolver, allowMissingAssets bool) (compiledRoutingPlan, error) {
+	c = c.Active()
 	var plan compiledRoutingPlan
 	plan.profilePorts = map[string][]string{}
 	for _, r := range c.Rules {
@@ -209,18 +210,24 @@ func compileRoutingPlan(c Config, geoPath, listsPath string, resolve refResolver
 		}
 	}
 	entries := make([]compiledEntry, 0, len(c.Rules))
+	listKinds := make(map[string]string, len(c.Lists))
+	for _, list := range c.Lists {
+		listKinds[list.Name] = list.Kind
+	}
 	expandList := compileListExpander(c.Lists, listsPath, c.Rules)
 	for ruleIndex, r := range c.Rules {
 		var domains, ips []string
+		var unexpandedIP bool
 		var err error
 		if allowMissingAssets {
-			domains, ips = ruleMatchesBestEffort(r, expand, expandList)
+			domains, ips, unexpandedIP = ruleMatchesBestEffort(r, expand, expandList, listKinds)
 		} else {
 			domains, ips, err = ruleMatchesWithLists(r, expand, expandList)
 			if err != nil {
 				return plan, err
 			}
 		}
+		hasNoMatchers := len(domains) == 0 && len(ips) == 0 && len(r.Domains) == 0 && len(r.IPs) == 0 && len(r.Sets) == 0 && len(r.Lists) == 0
 		network := r.Network
 		port := strings.Join(r.Ports, ",")
 		skipInline := false
@@ -274,6 +281,12 @@ func compileRoutingPlan(c Config, geoPath, listsPath string, resolve refResolver
 			allowTCP := r.Network == "" || strings.Contains(r.Network, "tcp")
 			allowUDP := r.Network == "" || strings.Contains(r.Network, "udp")
 			if len(r.ZapretL7) > 0 {
+				dlTCP, dlUDP := domainlessL7Protocols(r.ZapretL7, r.Network)
+				emitTrailingTCP := !unexpandedIP && len(ips) == 0 && len(dlTCP) > 0
+				emitTrailingUDP := !unexpandedIP && len(ips) == 0 && len(dlUDP) > 0
+				if allowMissingAssets && len(domains) == 0 && len(ips) == 0 && !hasNoMatchers && !emitTrailingTCP && !emitTrailingUDP {
+					continue
+				}
 				var tcpDB, udpDB, tcpDL, udpDL []string
 				hasUnknown := false
 				for _, proto := range r.ZapretL7 {
@@ -294,74 +307,82 @@ func compileRoutingPlan(c Config, geoPath, listsPath string, resolve refResolver
 						hasUnknown = true
 					}
 				}
-				// On domain/set/list-scoped rules (without IPs), scope domain-bearing
-				// L7 profiles (http, tls, quic) with --hostlist so trailing fallbacks
-				// never pull unrelated direct traffic into those profiles.
-				scopeDomainBearing := len(domains) > 0 && len(ips) == 0
-				emitL7 := func(dst *[][]string, protoFlag, filterPort string, hostlist bool, protos, desync []string) {
+				if allowMissingAssets && len(domains) == 0 && len(ips) == 0 && !hasNoMatchers {
+					tcpDB = nil
+					udpDB = nil
+				}
+				// Scope L7 profiles to match Xray routing:
+				// - domain-only rules: --hostlist for domain-bearing L7, unscoped for domainless/unknown (paired with trailing fallback).
+				// - IP-only rules: --ipset for all L7 protocols (no trailing fallback).
+				// - mixed domain+IP rules: separate --hostlist (domain-bearing) and --ipset (all L7) profiles; never AND them in one profile or emit unscoped profiles.
+				// - pure-L4 rules: unscoped.
+				hasDomains := len(domains) > 0
+				hasIPs := len(ips) > 0
+				const (
+					hostlistFlag = "--hostlist=/var/run/nadkop/current/zapret-hosts.txt"
+					ipsetFlag    = "--ipset=/var/run/nadkop/current/zapret-ips.txt"
+				)
+				emitL7 := func(dst *[][]string, scopeFlag, protoFlag, filterPort string, protos, desync []string) {
 					var prof []string
-					if hostlist {
-						prof = append(prof, "--hostlist=/var/run/nadkop/current/zapret-hosts.txt")
+					if scopeFlag != "" {
+						prof = append(prof, scopeFlag)
 					}
 					prof = append(prof, protoFlag+"="+filterPort, "--filter-l7="+strings.Join(protos, ","))
 					prof = append(prof, desync...)
 					*dst = append(*dst, prof)
 				}
+				emitScoped := func(protoFlag, filterPort string, dbProtos, dlProtos, desync []string) int {
+					allDL := append([]string{}, dlProtos...)
+					if hasUnknown {
+						allDL = append(allDL, "unknown")
+					}
+					allProtos := append(append([]string{}, dbProtos...), allDL...)
+					if len(allProtos) == 0 {
+						return 0
+					}
+					count := 0
+					switch {
+					case hasDomains && hasIPs:
+						if len(dbProtos) > 0 {
+							emitL7(&scopedL7Profiles, hostlistFlag, protoFlag, filterPort, dbProtos, desync)
+							count++
+						}
+						emitL7(&scopedL7Profiles, ipsetFlag, protoFlag, filterPort, allProtos, desync)
+						count++
+					case hasDomains:
+						if len(allDL) > 0 {
+							emitL7(&l7Profiles, "", protoFlag, filterPort, allDL, desync)
+							count++
+						}
+						if len(dbProtos) > 0 {
+							emitL7(&scopedL7Profiles, hostlistFlag, protoFlag, filterPort, dbProtos, desync)
+							count++
+						}
+					case hasIPs:
+						emitL7(&scopedL7Profiles, ipsetFlag, protoFlag, filterPort, allProtos, desync)
+						count++
+					default:
+						emitL7(&l7Profiles, "", protoFlag, filterPort, allProtos, desync)
+						count++
+					}
+					return count
+				}
 				emitted := 0
 				if allowUDP && (len(udpDB) > 0 || len(udpDL) > 0 || hasUnknown) {
-					if scopeDomainBearing {
-						if len(udpDL) > 0 || hasUnknown {
-							protos := append([]string{}, udpDL...)
-							if hasUnknown {
-								protos = append(protos, "unknown")
-							}
-							emitL7(&l7Profiles, "--filter-udp", portList, false, protos, udpDesyncArgs)
-							emitted++
-						}
-						if len(udpDB) > 0 {
-							emitL7(&scopedL7Profiles, "--filter-udp", portList, true, udpDB, udpDesyncArgs)
-							emitted++
-						}
-					} else {
-						protos := append(append([]string{}, udpDB...), udpDL...)
-						if hasUnknown {
-							protos = append(protos, "unknown")
-						}
-						emitL7(&l7Profiles, "--filter-udp", portList, false, protos, udpDesyncArgs)
-						emitted++
+					if n := emitScoped("--filter-udp", portList, udpDB, udpDL, udpDesyncArgs); n > 0 {
+						emitted += n
+						plan.profilePorts["udp"] = append(plan.profilePorts["udp"], portList)
 					}
-					plan.profilePorts["udp"] = append(plan.profilePorts["udp"], portList)
 				}
 				if allowTCP && (len(tcpDB) > 0 || len(tcpDL) > 0 || hasUnknown) {
-					if scopeDomainBearing {
-						if len(tcpDL) > 0 || hasUnknown {
-							protos := append([]string{}, tcpDL...)
-							if hasUnknown {
-								protos = append(protos, "unknown")
-							}
-							emitL7(&l7Profiles, "--filter-tcp", portList, false, protos, tcpDesyncArgs)
-							emitted++
-						}
-						if len(tcpDB) > 0 {
-							emitL7(&scopedL7Profiles, "--filter-tcp", portList, true, tcpDB, tcpDesyncArgs)
-							emitted++
-						}
-					} else {
-						protos := append(append([]string{}, tcpDB...), tcpDL...)
-						if hasUnknown {
-							protos = append(protos, "unknown")
-						}
-						emitL7(&l7Profiles, "--filter-tcp", portList, false, protos, tcpDesyncArgs)
-						emitted++
+					if n := emitScoped("--filter-tcp", portList, tcpDB, tcpDL, tcpDesyncArgs); n > 0 {
+						emitted += n
+						plan.profilePorts["tcp"] = append(plan.profilePorts["tcp"], portList)
 					}
-					plan.profilePorts["tcp"] = append(plan.profilePorts["tcp"], portList)
 				}
 				if emitted == 0 && !allowMissingAssets {
 					return plan, fmt.Errorf("Rule %s: selected Zapret L7 protocols do not match network %q", r.Name, r.Network)
 				}
-				dlTCP, dlUDP := domainlessL7Protocols(r.ZapretL7, r.Network)
-				emitTrailingTCP := len(ips) == 0 && len(dlTCP) > 0
-				emitTrailingUDP := len(ips) == 0 && len(dlUDP) > 0
 				if emitTrailingTCP {
 					recordTrailingSource(ruleIndex, r.Name)
 					if port == "" {
@@ -378,22 +399,7 @@ func compileRoutingPlan(c Config, geoPath, listsPath string, resolve refResolver
 						trailingUDPPorts = append(trailingUDPPorts, port)
 					}
 				}
-				if len(domains) == 0 && len(ips) == 0 && len(r.Lists) == 0 {
-					if emitTrailingTCP || emitTrailingUDP {
-						// Defer domainless TCP/UDP to the trailing fallback so it never
-						// hijacks later VPN/block rules or creates an L4 barrier. Keep
-						// explicit domain-bearing TCP inline if present.
-						if allowTCP && len(tcpDB) > 0 {
-							network = "tcp"
-						} else {
-							network = ""
-							skipInline = true
-						}
-					} else if network == "" {
-						network = deriveNetworkFromZapretL7(r.ZapretL7)
-					}
-				}
-			} else if len(domains) == 0 && len(ips) == 0 && len(r.Lists) == 0 {
+			} else if hasNoMatchers {
 				if allowUDP {
 					prof := []string{"--filter-udp=" + portList}
 					prof = append(prof, udpDesyncArgs...)
@@ -408,7 +414,8 @@ func compileRoutingPlan(c Config, geoPath, listsPath string, resolve refResolver
 				}
 			}
 		}
-		pureL4 := !skipInline && len(domains) == 0 && len(ips) == 0 && len(r.Lists) == 0 && (network != "" || port != "")
+		var pureL4 bool
+		network, skipInline, pureL4 = resolveInlineZapretL7(r, len(domains) > 0, len(ips) > 0)
 		if skipInline || (len(domains) == 0 && len(ips) == 0 && !pureL4) {
 			continue
 		}
@@ -574,8 +581,8 @@ func compileRoutingPlan(c Config, geoPath, listsPath string, resolve refResolver
 	sort.Strings(plan.zapretIPs)
 
 	// In nfqws, first matching profile wins. Emit in exact order:
-	// 1) L7 profiles (domainless + pure-L4), 2) hostlist-scoped domain-bearing
-	// L7 profiles, 3) --hostlist, 4) --ipset, 5) L4-only profiles.
+	// 1) L7 profiles (domainless + pure-L4), 2) hostlist/ipset-scoped L7
+	// profiles, 3) --hostlist, 4) --ipset, 5) L4-only profiles.
 	args := []string{"--qnum=200", "--uid=2147483647:2147483647", "--dpi-desync-fwmark=0x40000000"}
 	profileCount := 0
 	appendProfile := func(prof []string) {
@@ -608,7 +615,7 @@ func compileRoutingPlan(c Config, geoPath, listsPath string, resolve refResolver
 	return plan, nil
 }
 
-func ruleMatchesBestEffort(r Rule, expand, expandList func(string) ([]string, []string, error)) (domains, ips []string) {
+func ruleMatchesBestEffort(r Rule, expand, expandList func(string) ([]string, []string, error), listKinds map[string]string) (domains, ips []string, unexpandedIP bool) {
 	r = r.Active()
 	for _, d := range r.Domains {
 		domains = append(domains, "domain:"+d)
@@ -618,18 +625,28 @@ func ruleMatchesBestEffort(r Rule, expand, expandList func(string) ([]string, []
 		if d, ip, err := expand(set); err == nil {
 			domains = append(domains, d...)
 			ips = append(ips, ip...)
+		} else {
+			lower := strings.ToLower(strings.TrimSpace(set))
+			if !strings.HasPrefix(lower, "geosite:") {
+				unexpandedIP = true
+			}
 		}
 	}
 	for _, name := range r.Lists {
 		if expandList == nil {
+			if kind, ok := listKinds[name]; !ok || kind != "domains" {
+				unexpandedIP = true
+			}
 			continue
 		}
 		if d, ip, err := expandList(name); err == nil {
 			domains = append(domains, d...)
 			ips = append(ips, ip...)
+		} else if kind, ok := listKinds[name]; !ok || kind != "domains" {
+			unexpandedIP = true
 		}
 	}
-	return uniqueStrings(domains), uniqueStrings(ips)
+	return uniqueStrings(domains), uniqueStrings(ips), unexpandedIP
 }
 
 func CompileWithAssets(c Config, nodes []Node, geoPath, listsPath string) (Artifacts, error) {

@@ -66,6 +66,9 @@ func probeNodes(nodes []Node, refs []string) ([]Node, error) {
 	byTag := map[string]Node{}
 	pending := []string{}
 	for _, node := range nodes {
+		if _, _, separator := serverDetails(node); separator {
+			continue
+		}
 		byTag[node.Tag] = node
 		if wanted[node.serverID] {
 			pending = append(pending, node.Tag)
@@ -92,6 +95,9 @@ func probeNodes(nodes []Node, refs []string) ([]Node, error) {
 	}
 	result := []Node{}
 	for _, node := range nodes {
+		if _, _, separator := serverDetails(node); separator {
+			continue
+		}
 		if included[node.Tag] {
 			result = append(result, node)
 		}

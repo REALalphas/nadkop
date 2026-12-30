@@ -174,3 +174,124 @@ func TestProductGeoUpdateActuallyDisappearingSetIsRejected(t *testing.T) {
 		t.Fatal("rejected database changed the active pair")
 	}
 }
+
+func TestGeoUpdateAllowsRemoteListsAndChecksSets(t *testing.T) {
+	fixture := geoFixture(t)
+	site, err := os.ReadFile(filepath.Join(fixture, "current", "geosite.dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip, err := os.ReadFile(filepath.Join(fixture, "current", "geoip.dat"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	domain := append(pbInt(1, 2), pbString(2, []byte("another.test"))...)
+	siteWithoutService := pbString(1, append(pbString(1, []byte("OTHER")), pbString(2, domain)...))
+	if _, err := parseGeo(siteWithoutService, "geosite"); err != nil {
+		t.Fatal("replacement is not a valid database", err)
+	}
+
+	root := t.TempDir()
+	if err := InstallGeoFiles(root, site, ip); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.RWMutex
+	currentSite := site
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/site" {
+			mu.RLock()
+			data := currentSite
+			mu.RUnlock()
+			w.Write(data)
+			return
+		}
+		w.Write(ip)
+	}))
+	defer server.Close()
+	old := http.DefaultTransport
+	http.DefaultTransport = server.Client().Transport
+	defer func() { http.DefaultTransport = old }()
+
+	geo := GeoSettings{GeositeURL: server.URL + "/site", GeoIPURL: server.URL + "/ip"}
+	lists := []RuleList{{Name: "remote-domains", Kind: "domains", URL: "https://lists.example/domains.txt"}}
+
+	t.Run("list-only rule succeeds", func(t *testing.T) {
+		cfg := Config{
+			Geodata: geo,
+			Lists:   lists,
+			Rules:   []Rule{{Action: "zapret", Lists: []string{"remote-domains"}}},
+		}
+		if err := UpdateGeoData(context.Background(), cfg, root); err != nil {
+			t.Fatalf("geodata update failed with remote list rule: %v", err)
+		}
+	})
+
+	t.Run("list and valid set rule succeeds", func(t *testing.T) {
+		cfg := Config{
+			Geodata: geo,
+			Lists:   lists,
+			Rules: []Rule{
+				{Action: "proxy", Lists: []string{"remote-domains"}, Sets: []string{"geosite:service", "geoip:service"}},
+				{Action: "zapret", Lists: []string{"remote-domains"}, Sets: []string{"geosite:service"}},
+			},
+		}
+		if err := UpdateGeoData(context.Background(), cfg, root); err != nil {
+			t.Fatalf("geodata update failed with remote list and valid sets: %v", err)
+		}
+	})
+
+	good, _ := os.Readlink(filepath.Join(root, "current"))
+
+	t.Run("list and missing set still rejected", func(t *testing.T) {
+		mu.Lock()
+		currentSite = siteWithoutService
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			currentSite = site
+			mu.Unlock()
+		}()
+		cfg := Config{
+			Geodata: geo,
+			Lists:   lists,
+			Rules: []Rule{
+				{Action: "proxy", Lists: []string{"remote-domains"}},
+				{Action: "direct", Lists: []string{"remote-domains"}, Sets: []string{"geosite:service"}},
+			},
+		}
+		err := UpdateGeoData(context.Background(), cfg, root)
+		if err == nil {
+			t.Fatal("database without required set was accepted")
+		}
+		if strings.Contains(err.Error(), "is not loaded") {
+			t.Fatalf("unexpected remote list error: %v", err)
+		}
+		if !strings.Contains(err.Error(), "Databases were not updated:") {
+			t.Fatalf("unexpected error format: %v", err)
+		}
+		if after, _ := os.Readlink(filepath.Join(root, "current")); after != good {
+			t.Fatal("rejected database replaced the active pair")
+		}
+	})
+
+	t.Run("list and zapret-incompatible set still rejected", func(t *testing.T) {
+		cfg := Config{
+			Geodata: geo,
+			Lists:   lists,
+			Rules: []Rule{
+				{Action: "proxy", Lists: []string{"remote-domains"}},
+				{Action: "zapret", Lists: []string{"remote-domains"}, Sets: []string{"geosite:regex"}},
+			},
+		}
+		err := UpdateGeoData(context.Background(), cfg, root)
+		if err == nil {
+			t.Fatal("Zapret-incompatible set was accepted")
+		}
+		if !strings.Contains(err.Error(), "Zapret set contains regexp/keyword") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if after, _ := os.Readlink(filepath.Join(root, "current")); after != good {
+			t.Fatal("rejected database replaced the active pair")
+		}
+	})
+}

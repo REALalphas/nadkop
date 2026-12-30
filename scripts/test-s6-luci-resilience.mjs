@@ -379,7 +379,7 @@ try {
 
   await s6Case('S6-probe-busy-retry', 'One backend busy response is retried; pending clears and no selection changes', async create => {
     const fixture = await create(); const expected = await s6EditDraft(fixture);
-    fixture.s6Fault('probe', { kind: 'reject', payload: { error: 'Probe already running' } });
+    fixture.s6Fault('probe', { kind: 'reject', payload: { error: 'A probe is already running; retry in a few seconds' } });
     await s6Refresh(fixture).click(); await fixture.s6WaitCall('probe', 2); await s6WaitProbe(fixture);
     assert.equal(fixture.s6Count('probe'), 2); assert.equal(await s6Refresh(fixture).isEnabled(), true); await s6AssertDraft(fixture, expected);
   });

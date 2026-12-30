@@ -23,15 +23,20 @@ import (
 )
 
 const (
-	selfUpdateStateFile = "self-update.json"
-	selfUpdateLockFile  = "self-update.lock"
-	maxManifestBytes    = 65536
-	maxChecksumsBytes   = 65536
-	maxPackageBytes     = 64 << 20
-	updateHTTPTimeout   = 60 * time.Second
-	updateCheckTimeout  = 15 * time.Second
-	updateInstallTime   = 5 * time.Minute
+	selfUpdateStateFile         = "self-update.json"
+	selfUpdateLockFile          = "self-update.lock"
+	selfUpdateStateLockFile     = "self-update-state.lock"
+	maxManifestBytes            = 65536
+	maxChecksumsBytes           = 65536
+	maxPackageBytes             = 64 << 20
+	updateHTTPTimeout           = 60 * time.Second
+	updateCheckTimeout          = 15 * time.Second
+	updateInstallTime           = 5 * time.Minute
+	selfUpdateLockRetryTimeout  = 250 * time.Millisecond
+	selfUpdateLockRetryInterval = 2 * time.Millisecond
 )
+
+var errSelfUpdateBusy = errors.New("An update operation is already running")
 
 type selfUpdateState struct {
 	State       string               `json:"state"`
@@ -58,6 +63,16 @@ func (s selfUpdateState) active() bool {
 	return s.State == "checking" || s.State == "downloading" || s.State == "installing"
 }
 
+func (s selfUpdateState) running(now int64) bool {
+	if !s.active() {
+		return false
+	}
+	if s.WorkerPID == 0 && s.StartedAt > 0 && now >= s.StartedAt && now-s.StartedAt < 5 {
+		return true
+	}
+	return selfUpdateProcessAlive(s.WorkerPID, s.WorkerTick)
+}
+
 func (s selfUpdateState) public() selfUpdateState {
 	s.WorkerPID = 0
 	s.WorkerTick = ""
@@ -75,6 +90,10 @@ func (b backend) selfUpdateLockPath() string {
 	return filepath.Join(b.runtime, selfUpdateLockFile)
 }
 
+func (b backend) selfUpdateStateLockPath() string {
+	return filepath.Join(b.runtime, selfUpdateStateLockFile)
+}
+
 func (b backend) lockSelfUpdate() (func(), error) {
 	if err := os.MkdirAll(b.runtime, 0711); err != nil {
 		return nil, err
@@ -85,12 +104,153 @@ func (b backend) lockSelfUpdate() (func(), error) {
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		f.Close()
-		return nil, errors.New("An update operation is already running")
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, errSelfUpdateBusy
+		}
+		return nil, err
 	}
 	return func() {
 		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 		f.Close()
 	}, nil
+}
+
+// lockSelfUpdateState serializes read-modify-write access to self-update.json.
+// Lock ordering: always acquire self-update.lock (outer) before
+// self-update-state.lock (inner), or only attempt self-update.lock
+// non-blocking (LOCK_NB) while holding self-update-state.lock.
+func (b backend) lockSelfUpdateState() (func(), error) {
+	if err := os.MkdirAll(b.runtime, 0711); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(b.selfUpdateStateLockPath(), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		break
+	}
+	return func() {
+		syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+	}, nil
+}
+
+// selfUpdateLockBusy probes self-update.lock without creating it or its parent
+// directory when absent. Callers hold self-update-state.lock to serialize
+// probes against tryLockSelfUpdate.
+func (b backend) selfUpdateLockBusy() (bool, error) {
+	f, err := os.OpenFile(b.selfUpdateLockPath(), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return true, nil
+		}
+		return false, err
+	}
+	syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return false, nil
+}
+
+// tryLockSelfUpdate acquires self-update-state.lock around a non-blocking
+// self-update.lock attempt so in-process probes from selfUpdateStatus or
+// checkSelfUpdate cannot cause a spurious errSelfUpdateBusy for applySelfUpdate.
+func (b backend) tryLockSelfUpdate() (func(), error) {
+	unlockState, err := b.lockSelfUpdateState()
+	if err != nil {
+		return nil, err
+	}
+	defer unlockState()
+	return b.lockSelfUpdate()
+}
+
+// lockSelfUpdateForApply acquires self-update.lock for an update worker or CLI
+// apply, retrying briefly on errSelfUpdateBusy to ride out transient probes
+// (e.g. from external processes) while still failing fast when a real worker
+// holds the lock.
+func (b backend) lockSelfUpdateForApply(ctx context.Context) (func(), error) {
+	deadline := time.Now().Add(selfUpdateLockRetryTimeout)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		unlock, err := b.tryLockSelfUpdate()
+		if err == nil || !errors.Is(err, errSelfUpdateBusy) {
+			return unlock, err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, errSelfUpdateBusy
+		}
+		wait := selfUpdateLockRetryInterval
+		if remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (s selfUpdateState) withBusyLock() selfUpdateState {
+	if !s.active() {
+		s.State = "checking"
+		s.Message = errSelfUpdateBusy.Error()
+		s.Error = ""
+	}
+	return s
+}
+
+func (b backend) activeSelfUpdateState() (*selfUpdateState, error) {
+	unlockState, err := b.lockSelfUpdateState()
+	if err != nil {
+		return nil, err
+	}
+	defer unlockState()
+	return b.activeSelfUpdateStateLocked()
+}
+
+func (b backend) activeSelfUpdateStateLocked() (*selfUpdateState, error) {
+	current := b.readSelfUpdateState()
+	busy, err := b.selfUpdateLockBusy()
+	if err != nil {
+		return nil, err
+	}
+	if busy {
+		current = current.withBusyLock()
+		return &current, nil
+	}
+	if current.running(time.Now().Unix()) {
+		return &current, nil
+	}
+	return nil, nil
+}
+
+func (b backend) saveSelfUpdateState(s selfUpdateState) error {
+	unlockState, err := b.lockSelfUpdateState()
+	if err != nil {
+		return err
+	}
+	defer unlockState()
+	return b.writeSelfUpdateState(s)
 }
 
 func (b backend) readSelfUpdateState() selfUpdateState {
@@ -315,20 +475,40 @@ func verifySHA256(name string, data []byte, sums map[string]string) error {
 }
 
 func (b backend) selfUpdateStatus(ctx context.Context) selfUpdateState {
-	s := b.readSelfUpdateState()
 	pkgType, arch, installed := b.detectPackageEnv(ctx, command)
-	s.Installed = installed
-	s.PkgType = pkgType
-	s.Arch = arch
-	s.SourceURL = core.UpdateBaseURL(b.readUpdateConfig())
-	if s.active() && !(s.WorkerPID == 0 && time.Now().Unix()-s.StartedAt < 5) && !selfUpdateProcessAlive(s.WorkerPID, s.WorkerTick) {
-		s.State = "failed"
-		s.Error = "Update process stopped before finishing; inspect installed versions and service status"
-		s.Message = s.Error
-		if s.FinishedAt == 0 {
-			s.FinishedAt = time.Now().Unix()
+	sourceURL := core.UpdateBaseURL(b.readUpdateConfig())
+	now := time.Now().Unix()
+
+	var s selfUpdateState
+	if unlockState, err := b.lockSelfUpdateState(); err == nil {
+		s = b.readSelfUpdateState()
+		busy, lockErr := b.selfUpdateLockBusy()
+		s.Installed = installed
+		s.PkgType = pkgType
+		s.Arch = arch
+		s.SourceURL = sourceURL
+		if lockErr == nil {
+			if busy {
+				s = s.withBusyLock()
+			} else if s.active() && !s.running(now) {
+				s.State = "failed"
+				s.Error = "Update process stopped before finishing; inspect installed versions and service status"
+				s.Message = s.Error
+				s.WorkerPID = 0
+				s.WorkerTick = ""
+				if s.FinishedAt == 0 {
+					s.FinishedAt = now
+				}
+				_ = b.writeSelfUpdateState(s)
+			}
 		}
-		_ = b.writeSelfUpdateState(s)
+		unlockState()
+	} else {
+		s = b.readSelfUpdateState()
+		s.Installed = installed
+		s.PkgType = pkgType
+		s.Arch = arch
+		s.SourceURL = sourceURL
 	}
 	if s.Latest != nil {
 		if upgradable, downgrade, err := core.PlanUpdate(installed, *s.Latest); err == nil {
@@ -344,19 +524,44 @@ func (b backend) checkSelfUpdate(ctx context.Context, fetch func(context.Context
 	if fetch == nil {
 		fetch = fetchUpdateManifest
 	}
+	if active, err := b.activeSelfUpdateState(); err != nil {
+		return b.readSelfUpdateState().public(), err
+	} else if active != nil {
+		return active.public(), nil
+	}
 	cfg := b.readUpdateConfig()
 	sourceURL := core.UpdateBaseURL(cfg)
 	pkgType, arch, installed := b.detectPackageEnv(ctx, command)
 	manifest, err := fetch(ctx, sourceURL)
 	now := time.Now().Unix()
+
+	unlockState, lockErr := b.lockSelfUpdateState()
+	if lockErr != nil {
+		if err != nil {
+			return b.readSelfUpdateState().public(), err
+		}
+		return b.readSelfUpdateState().public(), lockErr
+	}
+	defer unlockState()
+	if active, activeErr := b.activeSelfUpdateStateLocked(); activeErr != nil {
+		if err != nil {
+			return b.readSelfUpdateState().public(), err
+		}
+		return b.readSelfUpdateState().public(), activeErr
+	} else if active != nil {
+		if err != nil {
+			return active.public(), err
+		}
+		return active.public(), nil
+	}
 	if err != nil {
 		s := b.readSelfUpdateState()
-		if !s.active() {
-			s.State = "failed"
-			s.Error = err.Error()
-			s.Message = err.Error()
-			s.FinishedAt = now
-		}
+		s.State = "failed"
+		s.Error = err.Error()
+		s.Message = err.Error()
+		s.FinishedAt = now
+		s.WorkerPID = 0
+		s.WorkerTick = ""
 		s.Installed = installed
 		s.PkgType = pkgType
 		s.Arch = arch
@@ -396,12 +601,41 @@ func (b backend) checkSelfUpdate(ctx context.Context, fetch func(context.Context
 	return s.public(), planErr
 }
 
-func (b backend) startSelfUpdateWorker(ctx context.Context) (selfUpdateState, error) {
-	current := b.readSelfUpdateState()
-	if current.active() && selfUpdateProcessAlive(current.WorkerPID, current.WorkerTick) {
-		return current.public(), errors.New("An update is already in progress")
+func startDetachedUpdateWorker(exe string) (int, string, error) {
+	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return 0, "", err
 	}
-	pkgType, arch, installed := b.detectPackageEnv(ctx, command)
+	defer devNull.Close()
+	cmd := exec.Command(exe, "update-worker")
+	cmd.Stdin = devNull
+	cmd.Stdout = devNull
+	cmd.Stderr = devNull
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return 0, "", err
+	}
+	pid := cmd.Process.Pid
+	tick := core.ProcessStart(pid)
+	go func() { _ = cmd.Wait() }()
+	return pid, tick, nil
+}
+
+func (b backend) startSelfUpdateWorker(ctx context.Context) (selfUpdateState, error) {
+	return b.startSelfUpdateWorkerWith(ctx, command, startDetachedUpdateWorker)
+}
+
+func (b backend) startSelfUpdateWorkerWith(
+	ctx context.Context,
+	run commandRunner,
+	start func(exe string) (int, string, error),
+) (selfUpdateState, error) {
+	if active, err := b.activeSelfUpdateState(); err != nil {
+		return b.readSelfUpdateState().public(), err
+	} else if active != nil {
+		return active.public(), errors.New("An update is already in progress")
+	}
+	pkgType, arch, installed := b.detectPackageEnv(ctx, run)
 	if pkgType == "" {
 		return selfUpdateState{}, errors.New("Automatic installation requires OpenWrt with apk or opkg")
 	}
@@ -412,11 +646,19 @@ func (b backend) startSelfUpdateWorker(ctx context.Context) (selfUpdateState, er
 	if err != nil {
 		exe = "/usr/bin/nadkop"
 	}
-	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	sourceURL := core.UpdateBaseURL(b.readUpdateConfig())
+
+	unlockState, err := b.lockSelfUpdateState()
 	if err != nil {
-		return selfUpdateState{}, err
+		return selfUpdateState{}, errors.New("Cannot record update state")
 	}
-	defer devNull.Close()
+	defer unlockState()
+	if active, err := b.activeSelfUpdateStateLocked(); err != nil {
+		return b.readSelfUpdateState().public(), err
+	} else if active != nil {
+		return active.public(), errors.New("An update is already in progress")
+	}
+	current := b.readSelfUpdateState()
 	s := selfUpdateState{
 		State:       "checking",
 		Message:     "Starting update check…",
@@ -426,28 +668,36 @@ func (b backend) startSelfUpdateWorker(ctx context.Context) (selfUpdateState, er
 		Available:   current.Available,
 		PkgType:     pkgType,
 		Arch:        arch,
-		SourceURL:   core.UpdateBaseURL(b.readUpdateConfig()),
+		SourceURL:   sourceURL,
 		LastCheckAt: current.LastCheckAt,
 		StartedAt:   time.Now().Unix(),
 	}
 	if err := b.writeSelfUpdateState(s); err != nil {
 		return selfUpdateState{}, errors.New("Cannot record update state")
 	}
-	cmd := exec.Command(exe, "update-worker")
-	cmd.Stdin = devNull
-	cmd.Stdout = devNull
-	cmd.Stderr = devNull
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
+	pid, tick, err := start(exe)
+	if err != nil {
 		s.State = "failed"
 		s.Error = "Cannot start update worker"
 		s.Message = s.Error
 		s.FinishedAt = time.Now().Unix()
+		s.WorkerPID = 0
+		s.WorkerTick = ""
 		_ = b.writeSelfUpdateState(s)
 		return selfUpdateState{}, errors.New(s.Error)
 	}
-	_ = cmd.Process.Release()
+	s.WorkerPID = pid
+	s.WorkerTick = tick
+	_ = b.writeSelfUpdateState(s)
 	return s.public(), nil
+}
+
+func startAndReap(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // RunSelfUpdate performs a full check, download, SHA256 verification, and
@@ -475,7 +725,7 @@ func (b backend) applySelfUpdate(
 	fetch func(context.Context, string) (core.UpdateManifest, error),
 	run commandRunner,
 ) (selfUpdateState, error) {
-	unlock, err := b.lockSelfUpdate()
+	unlock, err := b.lockSelfUpdateForApply(ctx)
 	if err != nil {
 		return b.selfUpdateStatus(ctx), err
 	}
@@ -508,7 +758,17 @@ func (b backend) applySelfUpdate(
 		WorkerPID:   pid,
 		WorkerTick:  tick,
 	}
+	unlockState, err := b.lockSelfUpdateState()
+	if err != nil {
+		return b.readSelfUpdateState().public(), err
+	}
+	current := b.readSelfUpdateState()
+	if current.running(now) && current.WorkerPID != 0 && current.WorkerPID != pid {
+		unlockState()
+		return current.public(), errSelfUpdateBusy
+	}
 	_ = b.writeSelfUpdateState(s)
+	unlockState()
 
 	fail := func(err error) (selfUpdateState, error) {
 		s.State = "failed"
@@ -517,7 +777,7 @@ func (b backend) applySelfUpdate(
 		s.FinishedAt = time.Now().Unix()
 		s.WorkerPID = 0
 		s.WorkerTick = ""
-		_ = b.writeSelfUpdateState(s)
+		_ = b.saveSelfUpdateState(s)
 		return s.public(), err
 	}
 
@@ -544,7 +804,7 @@ func (b backend) applySelfUpdate(
 		s.FinishedAt = time.Now().Unix()
 		s.WorkerPID = 0
 		s.WorkerTick = ""
-		_ = b.writeSelfUpdateState(s)
+		_ = b.saveSelfUpdateState(s)
 		return s.public(), nil
 	}
 	if len(upgradable) == 0 {
@@ -553,7 +813,7 @@ func (b backend) applySelfUpdate(
 		s.FinishedAt = time.Now().Unix()
 		s.WorkerPID = 0
 		s.WorkerTick = ""
-		_ = b.writeSelfUpdateState(s)
+		_ = b.saveSelfUpdateState(s)
 		return s.public(), nil
 	}
 
@@ -569,7 +829,7 @@ func (b backend) applySelfUpdate(
 	s.State = "downloading"
 	s.Available = true
 	s.Message = fmt.Sprintf("Downloading release %s…", manifest.Tag)
-	_ = b.writeSelfUpdateState(s)
+	_ = b.saveSelfUpdateState(s)
 
 	client := newUpdateHTTPClient(manifest.BaseURL, updateHTTPTimeout)
 	sumsBytes, _, err := fetchUpdateBytes(ctx, client, manifest.BaseURL+"/sha256sums", maxChecksumsBytes)
@@ -617,7 +877,7 @@ func (b backend) applySelfUpdate(
 
 	s.State = "installing"
 	s.Message = fmt.Sprintf("Installing release %s…", manifest.Tag)
-	_ = b.writeSelfUpdateState(s)
+	_ = b.saveSelfUpdateState(s)
 
 	installCtx, cancel := context.WithTimeout(ctx, updateInstallTime)
 	defer cancel()
@@ -648,6 +908,6 @@ func (b backend) applySelfUpdate(
 	s.FinishedAt = time.Now().Unix()
 	s.WorkerPID = 0
 	s.WorkerTick = ""
-	_ = b.writeSelfUpdateState(s)
+	_ = b.saveSelfUpdateState(s)
 	return s.public(), nil
 }

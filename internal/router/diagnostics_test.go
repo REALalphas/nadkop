@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -124,6 +126,61 @@ func TestDiagnosticDirectOnlySkipsZapret(t *testing.T) {
 	})
 	if !report.OK || report.Steps[4].State != "skipped" || report.Steps[5].State != "skipped" {
 		t.Fatalf("direct-only: %+v", report)
+	}
+}
+
+func TestDiagnosticSOCKSOnlyPortConflictFailsStep(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	b := fixture(t)
+	if err := os.MkdirAll(b.runtime, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := fmt.Sprintf(`{"sources":[],"rules":[],"socksPort":%d}`, port)
+	if err := os.WriteFile(b.config, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	report := b.diagnose(context.Background(), func(_ context.Context, name string, _ ...string) ([]byte, error) {
+		switch filepath.Base(name) {
+		case "xray":
+			return nil, nil
+		case "ubus":
+			return []byte(`{}`), nil
+		default:
+			t.Fatalf("unexpected command after listener conflict: %s", name)
+			return nil, nil
+		}
+	})
+	if report.OK || !strings.Contains(report.Error, "listener port") {
+		t.Fatalf("expected listener port conflict error, got %+v", report)
+	}
+	if len(report.Steps) != 7 {
+		t.Fatalf("unexpected step count: %+v", report)
+	}
+	for i, s := range report.Steps {
+		switch {
+		case i < 3:
+			if s.State != "ok" {
+				t.Fatalf("expected early step ok, got %+v", s)
+			}
+		case i == 3:
+			if s.ID != "xray" || s.State != "error" || s.Detail != report.Error {
+				t.Fatalf("expected xray step error matching report error, got %+v (report error: %q)", s, report.Error)
+			}
+		default:
+			if s.State != "skipped" {
+				t.Fatalf("expected dependent step skipped, got %+v", s)
+			}
+		}
+	}
+	files, _ := filepath.Glob(filepath.Join(b.runtime, "generation.*"))
+	if len(files) != 0 {
+		t.Fatal("diagnostic generation was not removed")
 	}
 }
 

@@ -187,11 +187,15 @@ func run() error {
 		return err
 	}
 	// Publish a complete directory in one rename. An existing generation is never overwritten.
-	parent := filepath.Dir(*output)
+	if *output == "" {
+		return fmt.Errorf("output path must not be empty")
+	}
+	outputPath := filepath.Clean(*output)
+	parent := filepath.Dir(outputPath)
 	if err := os.MkdirAll(parent, 0700); err != nil {
 		return err
 	}
-	if _, err := os.Lstat(*output); !os.IsNotExist(err) {
+	if _, err := os.Lstat(outputPath); !os.IsNotExist(err) {
 		return fmt.Errorf("output path already exists or cannot be inspected")
 	}
 	tmp, err := os.MkdirTemp(parent, ".nadkop-")
@@ -204,9 +208,9 @@ func run() error {
 			return err
 		}
 	}
-	if err := os.Rename(tmp, *output); err != nil {
+	if err := os.Rename(tmp, outputPath); err != nil {
 		return err
 	}
-	fmt.Println("generated", *output)
+	fmt.Println("generated", outputPath)
 	return nil
 }
