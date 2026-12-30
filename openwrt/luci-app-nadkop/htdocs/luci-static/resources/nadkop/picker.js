@@ -96,6 +96,7 @@ return baseclass.extend({
  icon: icon,
  dragType: dragType,
  country: country,
+ flag: flag,
  readDrag: readDrag,
  allowDrop: function(event) {
   if (event.dataTransfer && Array.from(event.dataTransfer.types || []).indexOf(dragType) >= 0) { event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; }

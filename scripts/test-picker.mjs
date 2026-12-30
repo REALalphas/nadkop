@@ -59,7 +59,7 @@ try {
    (children || []).forEach(append); return el;
   };
   window.config = config; window.servers = servers; window.refreshed = servers;
-  window.probes = []; window.notices = []; window.saved = null; window.failRefresh = false;
+  window.probes = []; window.exitChecks = []; window.notices = []; window.saved = null; window.failRefresh = false;
   window.serviceCalls = []; window.serviceStatus = {instances:{xray:{running:true}},enabled:true};
   const api = { declare({ method }) { return async (...args) => {
    if (method === 'service') {
@@ -77,6 +77,13 @@ try {
     {id:'geosite:regex-demo',name:'regex-demo',kind:'geosite',count:2,zapret:false}
    ],sources:{geositeURL:'https://data.test/site.dat',geoipURL:'https://data.test/ip.dat'}};
    if (method === 'probe') {window.probes.push(structuredClone(args));if(window.probeErrors?.length)return {error:window.probeErrors.shift()}; if(window.holdProbe)await new Promise(resolve => {window.releaseProbe=resolve;}); return {results:Object.fromEntries(args[0].map(id => [id,window.probeResults?.[id] || {available:true,delayMs:42}]))};}
+   if (method === 'check_exit') {
+    window.exitChecks.push(structuredClone(args));
+    const [refs, mode, url] = args;
+    return { mode, results: Object.fromEntries(refs.map(id => [id, mode === 'url'
+     ? { ok: true, statusCode: 302, finalURL: url + '/ok', latencyMs: 55 }
+     : { ok: true, countryCode: 'NL', exitIP: '203.0.113.10', latencyMs: 48 }])) };
+   }
    if (method === 'nodes') return window.failRefresh ? { error: 'Source unavailable' } : { nodes: window.refreshed };
    if (method === 'check') return window.checkResult || { ok: true, steps: ['config','sources','routes','xray','nfqws','nftables'].map((id, i) => ({ id, title: ['Configuration','Subscriptions','Routes','Xray','Zapret','nftables'][i], state: 'ok', detail: 'Checked', durationMs: i + 1 })) };
    if (method === 'zaprettune')return {job:null};
@@ -353,6 +360,33 @@ try {
 
  await rule(1).getByRole('button',{name:'Expand server list',exact:true}).click();
  assert.equal(await rule(1).locator('.nk-rule-servers>li:visible').count(),2);
+ // Verify rule-level and server-level Check exit modal render flags via picker.flag.
+ await rule(1).locator('.nk-exit-check').click();
+ const exitModal = page.getByRole('dialog', { name: 'Check exit · Rule 2' });
+ await exitModal.waitFor({ state: 'visible' });
+ await page.waitForFunction(() => document.querySelectorAll('[role=dialog] .nk-exit-outcome[data-state=ok]').length === 2);
+ assert.deepEqual(
+  await exitModal.locator('.nk-exit-server .nk-flag img').evaluateAll(els => els.map(el => el.getAttribute('src'))),
+  ['/luci-static/resources/nadkop/flags/nl.svg', '/luci-static/resources/nadkop/flags/de.svg']
+ );
+ assert.deepEqual(
+  await exitModal.locator('.nk-exit-outcome .nk-flag img').evaluateAll(els => els.map(el => el.getAttribute('src'))),
+  ['/luci-static/resources/nadkop/flags/nl.svg', '/luci-static/resources/nadkop/flags/nl.svg']
+ );
+ assert.equal(await exitModal.locator('.nk-exit-outcome > span:not(.nk-flag)').first().textContent(), 'NL · 203.0.113.10 · 48 ms');
+ await exitModal.getByLabel('URL to test through selected server').fill('https://check.test');
+ await exitModal.getByRole('button', { name: 'Test URL', exact: true }).click();
+ await page.waitForFunction(() => window.exitChecks.some(args => args[1] === 'url' && args[2] === 'https://check.test'));
+ await page.waitForFunction(() => document.querySelector('[role=dialog] .nk-exit-outcome')?.textContent.includes('HTTP 302'));
+ await exitModal.getByRole('button', { name: 'Close', exact: true }).click();
+ assert.equal(await exitModal.count(), 0);
+ await rule(1).locator('.nk-server-exit').first().click();
+ const singleExitModal = page.getByRole('dialog', { name: /Check exit · / });
+ await singleExitModal.waitFor({ state: 'visible' });
+ await page.waitForFunction(() => document.querySelectorAll('[role=dialog] .nk-exit-item').length === 1 && document.querySelector('[role=dialog] .nk-exit-outcome[data-state=ok]'));
+ assert.equal(await singleExitModal.locator('.nk-exit-outcome .nk-flag img').getAttribute('src'), '/luci-static/resources/nadkop/flags/nl.svg');
+ await singleExitModal.getByRole('button', { name: 'Close', exact: true }).click();
+ assert.equal(await singleExitModal.count(), 0);
  await page.evaluate(() => window.render(window.config));
  assert.equal(await rule(1).getByRole('button',{name:'Collapse server list',exact:true}).getAttribute('aria-expanded'),'true');
  assert.equal(await rule(1).locator('.nk-rule-servers>li:visible').count(),2,'reload lost expanded server list preference');
