@@ -10,8 +10,8 @@ set -eu
 BASE_URL="${1:-}"
 ARCH="${2:-$(uname -m)}"
 # Pinned release; override with NADKOP_CORE / NADKOP_UI / NADKOP_NFQWS env.
-CORE="${NADKOP_CORE:-0.5.0-r1}"
-UI="${NADKOP_UI:-0.5.0-r1}"
+CORE="${NADKOP_CORE:-0.6.0-r1}"
+UI="${NADKOP_UI:-0.6.0-r1}"
 NFQWS="${NADKOP_NFQWS:-2026.11.01-r1}"
 
 if [ ! -r /etc/openwrt_release ] || [ "$(id -u)" != 0 ]; then
