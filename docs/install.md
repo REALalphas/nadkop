@@ -38,7 +38,7 @@ sh /tmp/get-nadkop.sh BASE_URL [ARCH]
    the router. Other ARM64 ABIs and other architectures require a matching
    SDK build; changing the filename suffix does not change package compatibility.
    For the examples below, append each filename to
-   `https://realalphas.github.io/nadkop/releases/v0.5.0-r1/`. Download the
+   `https://realalphas.github.io/nadkop/releases/v0.6.0-r1/`. Download the
    packages together with `sha256sums` and `install-openwrt.sh`.
 2. Copy the three packages (`nadkop`, `nadkop-nfqws`,
    `luci-app-nadkop`) plus `sha256sums` and `install-openwrt.sh`
@@ -46,26 +46,26 @@ sh /tmp/get-nadkop.sh BASE_URL [ARCH]
    release assets; on other architectures the arch suffix differs):
 
    ```sh
-   scp nadkop-0.5.0-r1-x86_64.apk nadkop-nfqws-2026.11.01-r1-x86_64.apk luci-app-nadkop-0.5.0-r1.apk sha256sums install-openwrt.sh root@<router-ip>:/tmp/
+   scp nadkop-0.6.0-r1-x86_64.apk nadkop-nfqws-2026.11.01-r1-x86_64.apk luci-app-nadkop-0.6.0-r1.apk sha256sums install-openwrt.sh root@<router-ip>:/tmp/
    ```
 
 3. On the router, verify checksums for the three packages and installer:
 
    ```sh
-   cd /tmp && awk '$2 == "nadkop-0.5.0-r1-x86_64.apk" || $2 == "nadkop-nfqws-2026.11.01-r1-x86_64.apk" || $2 == "luci-app-nadkop-0.5.0-r1.apk" || $2 == "install-openwrt.sh"' sha256sums > nk.sums && sha256sum -c nk.sums
+   cd /tmp && awk '$2 == "nadkop-0.6.0-r1-x86_64.apk" || $2 == "nadkop-nfqws-2026.11.01-r1-x86_64.apk" || $2 == "luci-app-nadkop-0.6.0-r1.apk" || $2 == "install-openwrt.sh"' sha256sums > nk.sums && sha256sum -c nk.sums
    ```
 
 4. Install:
 
    ```sh
-   sh /tmp/install-openwrt.sh /tmp/nadkop-nfqws-2026.11.01-r1-x86_64.apk /tmp/nadkop-0.5.0-r1-x86_64.apk /tmp/luci-app-nadkop-0.5.0-r1.apk
+   sh /tmp/install-openwrt.sh /tmp/nadkop-nfqws-2026.11.01-r1-x86_64.apk /tmp/nadkop-0.6.0-r1-x86_64.apk /tmp/luci-app-nadkop-0.6.0-r1.apk
    ```
 
    Confirm that `nk.sums` contains all four entries before installing.
 
    For opkg-based systems use the `.ipk` files:
-   `nadkop_0.5.0-r1_x86_64.ipk`, `nadkop-nfqws_2026.11.01-r1_x86_64.ipk`,
-   `luci-app-nadkop_0.5.0-r1_all.ipk`.
+   `nadkop_0.6.0-r1_x86_64.ipk`, `nadkop-nfqws_2026.11.01-r1_x86_64.ipk`,
+   `luci-app-nadkop_0.6.0-r1_all.ipk`.
 
 5. Open LuCI → **Services → nadkop**, add a subscription and enable
    the rules. First-time setup notes (LAN device, flow offloading,

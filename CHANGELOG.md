@@ -1,5 +1,29 @@
 # Changelog
 
+## 2026-12-31 — core 0.6.0-r1, LuCI 0.6.0-r1
+
+### Probes, route tracing and live counters
+
+- Add LuCI encrypted DNS presets with live `test_dns` validation for DoH, DoT, and UDP upstreams (including IPv6 and configured local DNS handling).
+- Add on-demand `check_exit` probes for VPN exit IP/country and custom URL reachability with redirect-aware status reporting, SSRF validation, and sanitized URLs.
+- Add a deterministic route tester (`trace` RPC and LuCI diagnostics UI) evaluating saved or draft configurations across compiled routing rules, geodata, remote lists, encrypted DNS handling, hoisting, and Zapret profile matching.
+- Add tagged nftables traffic counters for transparent proxying, DNS interception, DoT/DoQ blocking, forward guards, and `nfqws` queues, exposed via status diagnostics with graceful degradation when unavailable.
+
+### Zapret L7 routing and diagnostics
+
+- Fix domainless Zapret L7 routing so raw IP TCP and UDP traffic uses trailing fallbacks without hijacking explicit VPN, block, or direct rules; scope domain-bearing, IP-only, and mixed domain+IP Zapret L7 profiles with `--hostlist` / `--ipset`, reject unsafe unscoped rules under a blocking default, and cap `nfqws` packet inspection for established flows.
+- Upgrade rule shadowing analysis with effective-order and per-item detection, remote list expansion, live LuCI warnings, one-click rule reordering, and synchronized Zapret L7 / pure-L4 handling (`resolveInlineZapretL7`).
+- Add data-driven geosite composition traits and overlap indicators, plus actionable DNS leak and encrypted DNS bypass diagnostics.
+
+### Bug fixes and reliability
+
+- Fix Zapret auto-tune aborting on the first strategy before `baseline_recheck`, updater skipping `nfqws` restarts on failure, and geodata updates failing when active rules reference remote lists.
+- Fix self-update worker zombie reaping and serialize self-update state transitions to prevent wedged updates or status races clobbering active installs.
+- Prevent unexpanded sets/lists from collapsing into pure-L4 rules in `trace` and shadowing analysis; normalize transport flags in `Config.hasTransport`, remove a dead validation branch, and catch stale profile/list references.
+- Fix `profileOutbounds` misclassifying proxies when `outbounds[0]` is `blackhole`, apply `BypassZapretMark` to XHTTP `downloadSettings.sockopt`, deduplicate case-variant keys in `Node` JSON round-trips, and omit stripped separator routing rules from `CompileProbe`.
+- Fix `checkListeners` UDP false positives, inconsistent diagnostics on SOCKS-only listener port conflicts, and trailing-slash handling in `nadkop generate -output`.
+- Fix LuCI `picker.flag` export (`TypeError` in the Check exit modal), probe busy retry regex, `lists` handling in `isZapretUDPOnlyRule`, and refreshing rule compatibility/errors after "Update databases".
+
 ## 2026-12-29 — core 0.5.0-r1, LuCI 0.5.0-r1
 
 ### Routing, L4/L7 rules and Zapret isolation
